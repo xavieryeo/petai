@@ -6,7 +6,7 @@ import pytest
 from conftest import run, scope
 
 from petai.cli import main
-from petai.config import DEFAULT_TOML, Config, ProviderConfig
+from petai.config import Config, ProviderConfig
 from petai.models import ModelResponse, ReasonJob, TaskSpec, TaskState
 from petai.observe import metrics
 from petai.providers import build_providers
@@ -19,7 +19,7 @@ WORKLOADS = ["agent.investigate", "review.finding", "report.draft", "custom.reas
 
 
 def test_generated_config_matches_runtime_defaults():
-    config = Config.model_validate(tomllib.loads(DEFAULT_TOML))
+    config = Config.model_validate(tomllib.loads(Config().to_toml()))
     assert config == Config()
     assert set(config.providers) == {"claude"}
     assert config.providers["claude"].model == "claude-opus-4-6"

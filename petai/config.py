@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -56,28 +56,31 @@ class Config(BaseModel):
             return cls.model_validate(tomllib.loads(path.read_text()))
         return cls()
 
+    def to_toml(self) -> str:
+        """Serialize to TOML. Single source of truth: the class defaults."""
+        lines = ["# PETAI configuration. These are engineering defaults, not provider limits.", ""]
+        d = self.model_dump()
+        # Top-level scalars first.
+        for key in ("provider", "context_token_budget", "max_output_bytes"):
+            lines.append(f"{key} = {_toml_val(d[key])}")
+        # Sections.
+        for section in ("concurrency", "scheduler"):
+            lines += ["", f"[{section}]"]
+            for k, v in d[section].items():
+                lines.append(f"{k} = {_toml_val(v)}")
+        for name, prov in d["providers"].items():
+            lines += ["", f"[providers.{name}]"]
+            for k, v in prov.items():
+                lines.append(f"{k} = {_toml_val(v)}")
+        lines.append("")
+        return "\n".join(lines)
 
-DEFAULT_TOML = """\
-# PETAI configuration. These are engineering defaults, not provider limits.
 
-context_token_budget = 12000
-
-[concurrency]
-active_targets = 3          # focus on 3 IPs at once; admit a 4th only when one finishes
-global_reasoning = 3        # concurrent model calls (burst control; allowance is the real limit)
-reasoning_per_target = 2
-process_slots = 4           # concurrent probes across all hosts
-processes_per_target = 2    # concurrent probes against one host
-processes_per_service = 1   # concurrent probes against one host:port
-
-[scheduler]
-aging_per_minute = 5.0
-lease_s = 60.0
-tick_s = 1.0
-
-[providers.claude]
-enabled = true
-slots = 2
-effort = "high"
-model = "claude-opus-4-6"
-"""
+def _toml_val(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, str):
+        return f'"{v}"'
+    if isinstance(v, (int, float)):
+        return str(v)
+    return str(v)

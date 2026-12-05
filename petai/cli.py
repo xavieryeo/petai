@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from .config import DEFAULT_TOML, Config, ProviderConfig
+from .config import Config, ProviderConfig
 from .models import Budget, TaskSpec
 from .observe import export_obsidian, metrics
 from .policy import Scope
@@ -56,7 +56,7 @@ def cmd_init(args):
     home.mkdir(parents=True, exist_ok=True)
     cfg = home / "petai.toml"
     if not cfg.exists():
-        cfg.write_text(DEFAULT_TOML)
+        cfg.write_text(Config().to_toml())
     Runtime(home).close()
     print(f"initialised workspace {home}")
 
