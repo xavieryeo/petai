@@ -120,7 +120,6 @@ class ModelRequest(BaseModel):
     effort: ReasoningEffort
     response_schema: dict[str, Any] | None = None
     resume_session: str | None = None
-    timeout_s: float = 600
 
 
 class ModelResponse(BaseModel):

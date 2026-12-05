@@ -132,7 +132,6 @@ class KnowledgeBase:
         target_id: str | None = None,
         kind: str | None = None,
         statuses: tuple[str, ...] = ("candidate", "observed", "validated"),
-        limit: int = 200,
     ) -> list[dict[str, Any]]:
         q = f"SELECT * FROM observations WHERE engagement_id=? AND status IN ({','.join('?' * len(statuses))})"
         args: list[Any] = [engagement_id, *statuses]
@@ -142,8 +141,7 @@ class KnowledgeBase:
         if kind:
             q += " AND kind=?"
             args.append(kind)
-        q += " ORDER BY created_at DESC LIMIT ?"
-        args.append(limit)
+        q += " ORDER BY created_at DESC"
         return [_row(r) for r in self.db.all(q, tuple(args))]
 
     def evidence_for(self, obs_id: str) -> list[dict[str, Any]]:

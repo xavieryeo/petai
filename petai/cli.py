@@ -32,8 +32,7 @@ def _rt(args, with_providers: bool = False):
     config = Config.load(home / "petai.toml")
     providers = {}
     if with_providers:
-        pc = config.providers.get(config.provider)
-        names = [config.provider] if pc and pc.enabled else []
+        names = [config.provider] if config.provider in config.providers else []
         providers = build_providers(names)
     return Runtime(home, config, providers)
 

@@ -32,8 +32,8 @@ class Runtime:
         self.governor = ResourceGovernor(self.config, self.db)
         self.providers: dict[str, Provider] = providers or {}
         self.router = ModelRouter(self.config, set(self.providers))
-        self.executor = Executor(self.db, self.artifacts, self.config.max_output_bytes)
-        self.context = ContextResolver(self.db, self.artifacts, self.knowledge, self.config.context_token_budget)
+        self.executor = Executor(self.db, self.artifacts)
+        self.context = ContextResolver(self.db, self.artifacts, self.knowledge)
 
     # -- engagements & targets -------------------------------------------
     def create_engagement(self, name: str, scope: Scope) -> str:

@@ -21,6 +21,7 @@ def test_v1_workspace_preserves_history_and_resumes_reasoning(tmp_path):
     # Restore the required columns and stored routing metadata from schema v1.
     rt.db.execute("ALTER TABLE tasks ADD COLUMN model_profile TEXT NOT NULL DEFAULT '{}'")
     rt.db.execute("ALTER TABLE invocations ADD COLUMN tier TEXT NOT NULL DEFAULT 'standard'")
+    rt.db.execute("ALTER TABLE provider_state ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0")
     rt.db.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
     rt.db.execute(
         "UPDATE tasks SET model_profile=?, checkpoint=? WHERE id=?",
@@ -46,5 +47,42 @@ def test_v1_workspace_preserves_history_and_resumes_reasoning(tmp_path):
     run(rt)
     assert rt.tasks.get(pending)["state"] == "completed"
     assert rt.db.one("SELECT COUNT(*) n FROM invocations")["n"] == 2
+    assert rt.db.one("PRAGMA integrity_check")[0] == "ok"
+    rt.close()
+
+
+def test_v2_workspace_clears_circuit_pause_and_preserves_other_pauses(tmp_path):
+    rt, fake = make_rt(tmp_path)
+    rt.db.execute("ALTER TABLE provider_state ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0")
+    rt.db.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+    rt.governor.pause_provider("fake", 120, "circuit open after 3 consecutive failures")
+    reasons = {
+        "limited": "throttled",
+        "quota": "usage allowance exhausted",
+        "auth": "authentication required (petai provider resume)",
+    }
+    for provider, reason in reasons.items():
+        rt.governor.pause_provider(provider, 3600, reason)
+    pauses = {
+        provider: dict(
+            rt.db.one("SELECT provider, paused_until, pause_reason FROM provider_state WHERE provider=?", (provider,))
+        )
+        for provider in reasons
+    }
+    history = [dict(row) for row in rt.db.all("SELECT * FROM events ORDER BY seq")]
+    home, config = rt.home, rt.config
+    rt.close()
+
+    rt = Runtime(home, config, {"fake": fake})
+    assert rt.db.one("SELECT value FROM meta WHERE key='schema_version'")["value"] == str(SCHEMA_VERSION)
+    assert "consecutive_failures" not in {row["name"] for row in rt.db.all("PRAGMA table_info(provider_state)")}
+    assert rt.governor.can_reason(None, "fake")[0]
+    for provider, expected in pauses.items():
+        assert dict(rt.db.one("SELECT * FROM provider_state WHERE provider=?", (provider,))) == expected
+        assert rt.governor.provider_paused(provider) == (True, reasons[provider])
+    assert [dict(row) for row in rt.db.all("SELECT * FROM events ORDER BY seq")] == history
+    rt.db.init_schema()
+    rt.governor.resume_provider("auth")
+    assert not rt.governor.provider_paused("auth")[0]
     assert rt.db.one("PRAGMA integrity_check")[0] == "ok"
     rt.close()

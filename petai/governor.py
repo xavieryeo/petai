@@ -1,4 +1,4 @@
-"""Resource governor: concurrency slots, provider admission and circuit breakers.
+"""Resource governor: concurrency slots, provider admission and provider pauses.
 
 Independent of both the scheduler (which asks) and the workers (which consume).
 Provider limits are subordinate to the global limit: one reasoning job takes a
@@ -42,8 +42,8 @@ class ResourceGovernor:
         if target_id and self.reasoning_by_target[target_id] >= c.reasoning_per_target:
             return False, "target reasoning slots full"
         pc = self.config.providers.get(provider)
-        if pc is None or not pc.enabled:
-            return False, f"provider {provider} disabled"
+        if pc is None:
+            return False, f"provider {provider} not configured"
         if self.by_provider[provider] >= pc.slots:
             return False, f"provider {provider} slots full"
         paused, why = self.provider_paused(provider)
@@ -98,7 +98,7 @@ class ResourceGovernor:
     def snapshot(self) -> dict:
         return {"reasoning": self.reasoning, "processes": self.processes, "by_provider": dict(self.by_provider)}
 
-    # -- provider health ---------------------------------------------------
+    # -- provider pauses ---------------------------------------------------
     def provider_paused(self, provider: str) -> tuple[bool, str]:
         row = self.db.one("SELECT paused_until, pause_reason FROM provider_state WHERE provider=?", (provider,))
         if row and row["paused_until"] and row["paused_until"] > time.time():
@@ -116,16 +116,8 @@ class ResourceGovernor:
             )
             self.db.event("provider.paused", {"provider": provider, "until": until, "reason": reason})
 
-    def record_success(self, provider: str) -> None:
-        self.db.execute(
-            "INSERT INTO provider_state(provider, consecutive_failures) VALUES (?,0) "
-            "ON CONFLICT(provider) DO UPDATE SET consecutive_failures=0",
-            (provider,),
-        )
-
     def record_failure(self, provider: str, kind: str, retry_after_s: float | None) -> None:
         """Distinguish transient throttling from exhausted allowance / auth problems."""
-        pc = self.config.providers[provider]
         if kind == "quota_exhausted":
             # Do not hammer an exhausted subscription; wait for the reset.
             self.pause_provider(provider, retry_after_s or 3600, "usage allowance exhausted")
@@ -135,23 +127,11 @@ class ResourceGovernor:
             return
         if kind == "rate_limited":
             self.pause_provider(provider, retry_after_s or 60, "throttled")
-        with self.db:
-            self.db.execute(
-                "INSERT INTO provider_state(provider, consecutive_failures) VALUES (?,1) "
-                "ON CONFLICT(provider) DO UPDATE SET consecutive_failures=consecutive_failures+1",
-                (provider,),
-            )
-            n = self.db.one("SELECT consecutive_failures FROM provider_state WHERE provider=?", (provider,))[
-                "consecutive_failures"
-            ]
-        if n >= pc.circuit_breaker_failures:
-            self.pause_provider(provider, pc.circuit_breaker_cooldown_s, f"circuit open after {n} consecutive failures")
 
     def resume_provider(self, provider: str) -> None:
         with self.db:
             self.db.execute(
-                "UPDATE provider_state SET paused_until=NULL, pause_reason=NULL,"
-                " consecutive_failures=0 WHERE provider=?",
+                "UPDATE provider_state SET paused_until=NULL, pause_reason=NULL WHERE provider=?",
                 (provider,),
             )
             self.db.event("provider.resumed", {"provider": provider})

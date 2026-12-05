@@ -10,13 +10,13 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 | --- | --- | --- |
 | Task registry | `petai/tasks.py` | Persistent DAG, materialised ancestry paths, state machine, idempotency keys |
 | Scheduler | `petai/scheduler.py` | DAG readiness → smooth weighted round robin across targets → priority + aging → admission. Leases, recovery, cancellation, deadlines, journalled decisions |
-| Resource governor | `petai/governor.py` | Global / per-provider / per-target reasoning slots, process slots, circuit breakers, quota vs throttle handling |
+| Resource governor | `petai/governor.py` | Global / per-provider / per-target reasoning slots, process slots, quota vs throttle handling |
 | Model router | `petai/router.py` | One shared model and reasoning effort for every LLM workload |
 | Policy engine | `petai/policy.py` | Scope (IP/CIDR/hostname globs), tool allowlist, denied args, time window, human approval gates |
 | Executor | `petai/executor.py` | argv only (no shell), deadlines, process-group kill, output → immutable artifacts |
 | Artifact engine | `petai/artifacts.py` | Content-addressed blobs (sha256), typed nodes and edges, recursive lineage |
 | Knowledge engine | `petai/knowledge.py` | Versioned observations, evidence by line/byte range with excerpt hashes, verification |
-| Context engine | `petai/context.py` | Per-invocation bounded bundle (ancestry, live observations, numbered excerpts), persisted as an artifact |
+| Context engine | `petai/context.py` | Per-invocation bundle (ancestry, live observations, full numbered output and evidence), persisted as an artifact |
 | Providers | `petai/providers/` | Claude through the Claude Agent SDK (native Claude Code login, built-in tools disabled), fake for tests |
 
 **Handlers** (`petai/handlers/`) are cheap step functions. They never call a model or run a process directly. They return the next job they need (`ReasonJob`, `ExecJob`, `Wait`, `Done`, `Fail`), and the scheduler admits it against the governor. No slot is held while a task waits: this is cooperative multitasking at task level. Models propose actions as structured output, and only the runtime executes them, after a policy check.
@@ -61,7 +61,13 @@ These are the only built-in tasks that call an LLM. Port scanning and XML parsin
 
 Every reasoning job uses the scalar `model` and `effort` settings under `[providers.claude]` in `petai.toml`. Claude uses the native Claude Code login. Reviews run in fresh sessions using the finding and its evidence.
 
-A reasoning task waits when Claude is busy, paused, disabled, or unavailable. `run --fake` uses the scripted provider for all reasoning jobs during a dry run. Deterministic handlers run directly without model calls.
+A reasoning task waits when Claude is busy, paused, or unavailable. `run --fake` uses the scripted provider for all reasoning jobs during a dry run. Deterministic handlers run directly without model calls.
+
+The configured provider is always enabled. PETAI imposes no per-invocation timeout on Claude calls; existing `enabled` and provider `timeout_s` settings are ignored and can be removed. Explicit task deadlines, cancellation, and command execution timeouts still apply.
+
+PETAI sends context without token budgets, excerpt truncation, or observation/execution count caps, and captures full command output. Claude SDK calls have no PETAI turn cap. The SDK and model's own limits still apply. Legacy `context_token_budget` and `max_output_bytes` settings are ignored and can be removed. Command output is collected in memory before being stored as an artifact.
+
+`slots` limits simultaneous calls. Ordinary provider failures use the task's retry budget. Rate-limit responses, exhausted quotas, and authentication errors pause the provider. Legacy `circuit_breaker_failures` and `circuit_breaker_cooldown_s` settings are ignored and can be removed; existing circuit-breaker pauses are cleared when the workspace opens.
 
 Model and effort are included in the invocation context artifacts and the events shown by `petai explain`. Metrics group invocations by model. `petai init` writes these defaults for new workspaces. Existing databases migrate automatically when opened, preserving tasks, invocation records, evidence, and the event journal. For an older configuration, remove `provider_order`, `[task_providers]`, and other provider sections, and replace the `models` map with `model = "claude-opus-4-6"` under `[providers.claude]`.
 

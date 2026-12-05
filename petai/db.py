@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -186,8 +186,7 @@ CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id);
 CREATE TABLE IF NOT EXISTS provider_state (
     provider TEXT PRIMARY KEY,
     paused_until REAL,
-    pause_reason TEXT,
-    consecutive_failures INTEGER NOT NULL DEFAULT 0
+    pause_reason TEXT
 );
 """
 
@@ -216,6 +215,15 @@ class Database:
                 self.execute(
                     "UPDATE tasks SET pending_job=json_remove(pending_job, '$.tier'),"
                     " checkpoint=json_remove(checkpoint, '$.affinity_provider')"
+                )
+                self.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+            version = 2
+        if version == 2:
+            with self:
+                self.execute("ALTER TABLE provider_state DROP COLUMN consecutive_failures")
+                self.execute(
+                    "UPDATE provider_state SET paused_until=NULL, pause_reason=NULL"
+                    " WHERE pause_reason LIKE 'circuit open after % consecutive failures'"
                 )
                 self.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
 

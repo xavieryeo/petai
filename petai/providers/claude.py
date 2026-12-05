@@ -7,7 +7,6 @@ and PETAI's own executor runs them under the policy engine.
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 import claude_agent_sdk as claude_sdk
@@ -29,7 +28,6 @@ class ClaudeAgentProvider:
             system_prompt=request.system,
             tools=[],  # no built-in tools: PETAI owns execution
             setting_sources=[],  # isolation: ignore filesystem settings/hooks
-            max_turns=4 if request.response_schema else 1,
             resume=request.resume_session,
             output_format=(
                 {"type": "json_schema", "schema": request.response_schema} if request.response_schema else None
@@ -38,14 +36,11 @@ class ClaudeAgentProvider:
         texts: list[str] = []
         result = None
         try:
-            async with asyncio.timeout(request.timeout_s):
-                async for msg in claude_sdk.query(prompt=request.prompt, options=options):
-                    if isinstance(msg, claude_sdk.AssistantMessage):
-                        texts.extend(b.text for b in msg.content if isinstance(b, claude_sdk.TextBlock))
-                    elif isinstance(msg, claude_sdk.ResultMessage):
-                        result = msg
-        except TimeoutError as exc:
-            raise ProviderError("timeout", f"no result within {request.timeout_s}s") from exc
+            async for msg in claude_sdk.query(prompt=request.prompt, options=options):
+                if isinstance(msg, claude_sdk.AssistantMessage):
+                    texts.extend(b.text for b in msg.content if isinstance(b, claude_sdk.TextBlock))
+                elif isinstance(msg, claude_sdk.ResultMessage):
+                    result = msg
         except claude_sdk.CLINotFoundError as exc:
             raise ProviderError("unavailable", "Claude Code CLI not found") from exc
         except claude_sdk.ClaudeSDKError as exc:

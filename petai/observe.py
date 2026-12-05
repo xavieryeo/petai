@@ -93,7 +93,7 @@ def export_obsidian(rt: Runtime, engagement_id: str, out: Path) -> int:
         (out / f"{_safe(t['id'])}.md").write_text("\n".join(body) + "\n")
         n += 1
     for o in rt.knowledge.query(
-        engagement_id, statuses=("candidate", "observed", "validated", "rejected", "superseded"), limit=100000
+        engagement_id, statuses=("candidate", "observed", "validated", "rejected", "superseded")
     ):
         body = [
             f"# {o['id']}",

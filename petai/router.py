@@ -23,6 +23,6 @@ class ModelRouter:
     def candidates(self) -> list[Route]:
         provider = self.config.provider
         pc = self.config.providers.get(provider)
-        if provider not in self.available or pc is None or not pc.enabled:
+        if provider not in self.available or pc is None:
             return []
         return [Route(provider, pc.model, pc.effort)]

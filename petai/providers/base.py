@@ -10,5 +10,5 @@ class Provider(Protocol):
     supports_resume: bool
 
     async def invoke(self, request: ModelRequest) -> ModelResponse:
-        """Run one bounded reasoning invocation. Raise ProviderError on failure."""
+        """Run one reasoning invocation. Raise ProviderError on failure."""
         ...

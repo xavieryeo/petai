@@ -26,7 +26,7 @@ def test_generated_config_matches_runtime_defaults():
 
 
 @pytest.mark.parametrize("task_type", WORKLOADS)
-@pytest.mark.parametrize("blocked_by", ["slots", "pause", "disabled", "unavailable"])
+@pytest.mark.parametrize("blocked_by", ["slots", "pause", "unavailable"])
 def test_reasoning_waits_for_claude(tmp_path, task_type, blocked_by):
     config = Config()
     config.providers["claude"].slots = 1
@@ -41,8 +41,6 @@ def test_reasoning_waits_for_claude(tmp_path, task_type, blocked_by):
         grant = rt.governor.acquire_reasoning(None, "claude")
     elif blocked_by == "pause":
         rt.governor.pause_provider("claude", 60, "test pause")
-    elif blocked_by == "disabled":
-        config.providers["claude"].enabled = False
     else:
         rt.router.available.remove("claude")
 
@@ -55,8 +53,6 @@ def test_reasoning_waits_for_claude(tmp_path, task_type, blocked_by):
         rt.governor.release(grant)
     elif blocked_by == "pause":
         rt.governor.resume_provider("claude")
-    elif blocked_by == "disabled":
-        config.providers["claude"].enabled = True
     else:
         rt.router.available.add("claude")
     plan = sched.select()

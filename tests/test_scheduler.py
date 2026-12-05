@@ -109,25 +109,29 @@ def test_malformed_response_bounded_correction(tmp_path):
     assert rt.knowledge.get(obs)["status"] == "validated"
 
 
-def test_quota_exhaustion_pauses_provider_without_charging_task(tmp_path):
-    rt, _ = make_rt(tmp_path, responder=lambda r: ProviderError("quota_exhausted", "usage limit", 3600))
+@pytest.mark.parametrize(
+    ("kind", "retry_after_s", "retries"),
+    [("quota_exhausted", 3600, 0), ("auth", None, 0), ("rate_limited", 45, 1)],
+)
+def test_provider_errors_pause_with_appropriate_retry_charge(tmp_path, kind, retry_after_s, retries):
+    rt, _ = make_rt(tmp_path, responder=lambda r: ProviderError(kind, "provider error", retry_after_s))
     eid = rt.create_engagement("e", scope())
     t = rt.tasks.create(eid, TaskSpec(type="test.think", objective="x"))
     run(rt, max_provider_wait_s=0)
     task = rt.tasks.get(t)
     assert task["state"] == "ready"
-    assert task["usage"]["retries"] == 0
+    assert task["usage"]["retries"] == retries
     assert rt.governor.provider_paused("fake")[0]
 
 
 def test_transient_errors_retry_then_fail(tmp_path):
-    rt, fake = make_rt(tmp_path, responder=lambda r: ProviderError("timeout", "slow"))
-    rt.config.providers["fake"].circuit_breaker_failures = 100
+    rt, fake = make_rt(tmp_path, responder=lambda r: ProviderError("unavailable", "service error"))
     eid = rt.create_engagement("e", scope())
     t = rt.tasks.create(eid, TaskSpec(type="test.think", objective="x", budget=Budget(max_retries=2)))
-    run(rt)
+    run(rt, max_provider_wait_s=0)
     assert rt.tasks.get(t)["state"] == "failed"
     assert len(fake.calls) == 3
+    assert not rt.governor.provider_paused("fake")[0]
 
 
 def test_recovery_after_crash(tmp_path):

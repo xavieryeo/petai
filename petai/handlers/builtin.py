@@ -149,7 +149,7 @@ INVESTIGATE_SCHEMA: dict[str, Any] = {
 }
 
 INVESTIGATE_INSTRUCTION = """Work towards the task objective.
-1. Record new observations strictly supported by the numbered output excerpts in context
+1. Record new observations strictly supported by the numbered output in context
    (cite artifact_id and [first_line, last_line]). Use kind "finding" only for security-relevant issues.
 2. Choose ONE next_action:
    - "exec": a single command as argv (no shell), using only tools in scope.allowed_tools and hosts in scope.

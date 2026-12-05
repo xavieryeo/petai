@@ -588,7 +588,6 @@ class Scheduler:
             prompt=prompt,
             effort=route.effort,
             response_schema=job.response_schema,
-            timeout_s=rt.config.providers[route.provider].timeout_s,
         )
         started = time.time()
         error: ProviderError | None = None
@@ -670,7 +669,6 @@ class Scheduler:
             else:
                 self._retry_or(task_id, TaskState.FAILED, str(error), job=job.model_dump())
             return
-        rt.governor.record_success(route.provider)
         usage["invocations"] += 1
         cp["session_id"] = resp.session_id
         structured = resp.structured

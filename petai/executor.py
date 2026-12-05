@@ -25,10 +25,9 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, db: Database, artifacts: ArtifactStore, max_output_bytes: int):
+    def __init__(self, db: Database, artifacts: ArtifactStore):
         self.db = db
         self.artifacts = artifacts
-        self.max_output_bytes = max_output_bytes
 
     def record_denied(
         self, *, task_id: str, engagement_id: str, target_id: str | None, argv: list[str], purpose: str, reason: str
@@ -88,8 +87,7 @@ class Executor:
         status, error = "completed", None
         try:
             async with asyncio.timeout(timeout_s):
-                out, err = await asyncio.gather(self._read(proc.stdout), self._read(proc.stderr))
-                await proc.wait()
+                out, err = await proc.communicate()
         except TimeoutError:
             self._kill(proc)
             await proc.wait()
@@ -103,14 +101,13 @@ class Executor:
                     (time.time(), "cancelled", ex_id),
                 )
             raise
-        truncated = len(out) >= self.max_output_bytes or len(err) >= self.max_output_bytes
         stdout_art = self.artifacts.put(
             out,
             type="command_output",
             engagement_id=engagement_id,
             producer_id=ex_id,
             target_id=target_id,
-            extra={"stream": "stdout", "truncated": truncated},
+            extra={"stream": "stdout"},
         )
         stderr_art = (
             self.artifacts.put(
@@ -140,14 +137,6 @@ class Executor:
                 engagement_id=engagement_id,
             )
         return ExecResult(ex_id, status, proc.returncode, stdout_art, stderr_art, dur, error)
-
-    async def _read(self, stream: asyncio.StreamReader) -> bytes:
-        chunks, total = [], 0
-        while chunk := await stream.read(65536):
-            if total < self.max_output_bytes:
-                chunks.append(chunk[: self.max_output_bytes - total])
-            total += len(chunk)
-        return b"".join(chunks)
 
     @staticmethod
     def _kill(proc: asyncio.subprocess.Process) -> None:
