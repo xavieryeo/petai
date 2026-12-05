@@ -1,0 +1,9 @@
+{
+  "include": ["10.10.10.0/24", "*.lab.example"],
+  "exclude": ["10.10.10.1"],
+  "allowed_tools": ["nmap", "curl", "whatweb", "nikto"],
+  "approval_required": ["nikto"],
+  "denied_args": ["--script=brute", "-sU"],
+  "not_before": null,
+  "not_after": null
+}

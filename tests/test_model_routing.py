@@ -1,0 +1,196 @@
+import json
+import tomllib
+
+import claude_agent_sdk
+import pytest
+from conftest import run, scope
+
+from petai.cli import main
+from petai.config import DEFAULT_TOML, Config, ProviderConfig
+from petai.models import ModelResponse, ReasonJob, TaskSpec, TaskState
+from petai.observe import metrics
+from petai.providers import build_providers
+from petai.providers.fake import FakeProvider
+from petai.router import ModelRouter
+from petai.runtime import Runtime
+from petai.scheduler import Scheduler
+
+WORKLOADS = ["agent.investigate", "review.finding", "report.draft", "custom.reasoning"]
+
+
+def test_generated_config_matches_runtime_defaults():
+    config = Config.model_validate(tomllib.loads(DEFAULT_TOML))
+    assert config == Config()
+    assert set(config.providers) == {"claude"}
+    assert config.providers["claude"].model == "claude-opus-4-6"
+
+
+@pytest.mark.parametrize("task_type", WORKLOADS)
+@pytest.mark.parametrize("blocked_by", ["slots", "pause", "disabled", "unavailable"])
+def test_reasoning_waits_for_claude(tmp_path, task_type, blocked_by):
+    config = Config()
+    config.providers["claude"].slots = 1
+    # A registered test adapter must never become an automatic fallback.
+    config.providers["fake"] = ProviderConfig(model="fake")
+    rt = Runtime(tmp_path, config, {"claude": FakeProvider(), "fake": FakeProvider()})
+    eid = rt.create_engagement("test", scope())
+    tid = rt.tasks.create(eid, TaskSpec(type=task_type, objective="test routing"))
+    rt.tasks.transition(tid, TaskState.READY, pending_job=ReasonJob(instruction="test").model_dump())
+    grant = None
+    if blocked_by == "slots":
+        grant = rt.governor.acquire_reasoning(None, "claude")
+    elif blocked_by == "pause":
+        rt.governor.pause_provider("claude", 60, "test pause")
+    elif blocked_by == "disabled":
+        config.providers["claude"].enabled = False
+    else:
+        rt.router.available.remove("claude")
+
+    assert rt.governor.can_reason(None, "fake")[0]
+    sched = Scheduler(rt)
+    assert sched.select() is None
+    assert rt.tasks.get(tid)["state"] == "ready"
+
+    if blocked_by == "slots":
+        rt.governor.release(grant)
+    elif blocked_by == "pause":
+        rt.governor.resume_provider("claude")
+    elif blocked_by == "disabled":
+        config.providers["claude"].enabled = True
+    else:
+        rt.router.available.add("claude")
+    plan = sched.select()
+    assert (plan.route.provider, plan.route.model, plan.route.effort) == (
+        "claude",
+        "claude-opus-4-6",
+        config.providers["claude"].effort,
+    )
+    rt.close()
+
+
+def test_router_uses_scalar_model_configuration():
+    config = Config(providers={"claude": ProviderConfig(model="configured-model", effort="max")})
+    (route,) = ModelRouter(config, {"claude"}).candidates()
+    assert (route.provider, route.model, route.effort) == ("claude", "configured-model", "max")
+
+
+def test_retired_provider_pause_does_not_keep_scheduler_waiting(tmp_path):
+    rt = Runtime(tmp_path, Config(), build_providers(["claude"]))
+    eid = rt.create_engagement("test", scope())
+    tid = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="Pending work"))
+    rt.tasks.transition(tid, TaskState.READY, pending_job=ReasonJob(instruction="test").model_dump())
+    rt.governor.pause_provider("retired-provider", 60, "old allowance exhausted")
+    sched = Scheduler(rt)
+    assert not sched._worth_waiting(600)
+    rt.governor.pause_provider("claude", 60, "current allowance exhausted")
+    assert sched._worth_waiting(600)
+    rt.close()
+
+
+def test_investigation_review_report_through_claude_adapter(tmp_path, monkeypatch):
+    claude_options = []
+    report_text = "# Assessment report\n\nEvidence reviewed."
+    config = Config()
+    rt = Runtime(tmp_path, config, build_providers(["claude"]))
+    eid = rt.create_engagement("test", scope())
+    artifact = rt.artifacts.put("Test finding evidence\n", type="command_output", engagement_id=eid)
+    finding = {
+        "observations": [
+            {
+                "statement": "Test finding",
+                "kind": "finding",
+                "evidence": [{"artifact_id": artifact, "lines": [1, 1]}],
+            }
+        ],
+        "next_action": {"type": "done"},
+    }
+
+    async def query(*, prompt, options):
+        assert "## Context (JSON)" in prompt
+        claude_options.append(options)
+        structured = None
+        if options.output_format:
+            properties = options.output_format["schema"]["properties"]
+            structured = (
+                finding
+                if "observations" in properties
+                else {"verdict": "validated", "rationale": "Supported by evidence"}
+            )
+        yield claude_agent_sdk.ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=1,
+            session_id=f"test-session-{len(claude_options)}",
+            structured_output=structured,
+            result=report_text if structured is None else None,
+            usage={"input_tokens": 10, "output_tokens": 20},
+        )
+
+    monkeypatch.setattr(claude_agent_sdk, "query", query)
+    monkeypatch.setenv("CLAUDE_CODE_EFFORT_LEVEL", "low")
+
+    investigation = rt.tasks.create(
+        eid, TaskSpec(type="agent.investigate", objective="Investigate", context_refs=[artifact])
+    )
+    run(rt)
+    assert rt.tasks.get(investigation)["state"] == "completed"
+
+    (obs,) = rt.knowledge.query(eid, kind="finding")
+    review = rt.tasks.create(
+        eid,
+        TaskSpec(type="review.finding", objective="Review", params={"observation_id": obs["id"]}),
+    )
+    report = rt.tasks.create(
+        eid,
+        TaskSpec(
+            type="report.draft",
+            objective="Report",
+            dependencies=[review],
+            params={"validated_only": True},
+        ),
+    )
+    run(rt)
+    assert rt.tasks.get(review)["state"] == rt.tasks.get(report)["state"] == "completed"
+    assert rt.knowledge.get(obs["id"])["status"] == "validated"
+    assert rt.artifacts.read_text(rt.tasks.get(report)["result"]["report_artifact"]) == report_text
+    assert len(claude_options) == 3
+    for options in claude_options:
+        assert (options.model, options.effort) == ("claude-opus-4-6", config.providers["claude"].effort)
+        assert options.thinking == {"type": "adaptive"}
+        assert options.env["CLAUDE_CODE_EFFORT_LEVEL"] == config.providers["claude"].effort
+        assert options.tools == []
+        assert options.resume is None
+    assert claude_options[0].output_format["type"] == "json_schema"
+    assert claude_options[1].output_format["type"] == "json_schema"
+    assert claude_options[2].output_format is None
+
+    for tid in [investigation, review, report]:
+        (event,) = [e for e in rt.explain(tid) if e["kind"] == "invocation.finished"]
+        assert (event["model"], event["effort"]) == ("claude-opus-4-6", config.providers["claude"].effort)
+        row = rt.db.one("SELECT context_artifact FROM invocations WHERE task_id=?", (tid,))
+        context = json.loads(rt.artifacts.read_text(row["context_artifact"]))
+        assert (context["model"], context["effort"]) == ("claude-opus-4-6", config.providers["claude"].effort)
+    assert metrics(rt)["invocations"]["by_model"] == {"claude-opus-4-6": 3}
+    rt.close()
+
+
+def test_fake_cli_overrides_shared_model(tmp_path, monkeypatch):
+    calls = []
+
+    async def invoke(_self, request):
+        calls.append(request)
+        return ModelResponse(text=json.dumps({"observations": [], "next_action": {"type": "done"}}))
+
+    monkeypatch.setattr(FakeProvider, "invoke", invoke)
+    main(["--home", str(tmp_path), "init"])
+    rt = Runtime(tmp_path)
+    eid = rt.create_engagement("test", scope())
+    tid = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="Dry run"))
+    rt.close()
+    main(["--home", str(tmp_path), "run", "--fake"])
+    rt = Runtime(tmp_path)
+    assert rt.tasks.get(tid)["state"] == "completed"
+    assert len(calls) == 1 and calls[0].model == "fake"
+    rt.close()
