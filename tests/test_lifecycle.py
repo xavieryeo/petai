@@ -1,6 +1,5 @@
 import asyncio
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 from conftest import make_case, scope
@@ -9,23 +8,8 @@ from petai.bootstrap import build_scheduler
 from petai.models import ExecJob, ReasonJob, TaskSpec, TaskState
 from petai.providers.fake import FakeProvider
 from petai.run_lock import SchedulerLocked, workspace_lock
-
-
-def test_failed_lock_acquisition_closes_file(tmp_path, monkeypatch):
-    handles = []
-    original = Path.open
-
-    def record_open(self, *args, **kw):
-        handle = original(self, *args, **kw)
-        handles.append(handle)
-        return handle
-
-    monkeypatch.setattr(Path, "open", record_open)
-    with workspace_lock(tmp_path / "scheduler.lock"):
-        with pytest.raises(SchedulerLocked), workspace_lock(tmp_path / "scheduler.lock"):
-            pytest.fail("second lock acquired")
-        assert handles[-1].closed
-    assert all(handle.closed for handle in handles)
+from petai.tasks import TaskRegistry
+from petai.workspace import initialize_workspace, open_workspace
 
 
 def test_recovery_failure_releases_lock_without_activating_providers(tmp_path, monkeypatch):
@@ -41,7 +25,7 @@ def test_recovery_failure_releases_lock_without_activating_providers(tmp_path, m
     with pytest.raises(RuntimeError, match="recovery failed"):
         asyncio.run(scheduler.run())
     assert calls == []
-    with workspace_lock(scheduler.lock_path):
+    with workspace_lock(scheduler.workspace_path):
         assert case.db.one("SELECT 1")[0] == 1
 
 
@@ -52,7 +36,7 @@ def test_partial_activation_failure_closes_adapters_before_unlock(tmp_path, monk
     class Adapter(FakeProvider):
         async def aclose(self):
             order.append("closed")
-            with pytest.raises(SchedulerLocked), workspace_lock(case.home / "scheduler.lock"):
+            with pytest.raises(SchedulerLocked), workspace_lock(case.home):
                 pytest.fail("cleanup ran outside lock")
             assert case.db.one("SELECT 1")[0] == 1
 
@@ -69,7 +53,7 @@ def test_partial_activation_failure_closes_adapters_before_unlock(tmp_path, monk
     with pytest.raises(RuntimeError, match="activation failed"):
         asyncio.run(scheduler.run())
     assert order == ["recovered", "activated", "closed"]
-    with workspace_lock(scheduler.lock_path):
+    with workspace_lock(scheduler.workspace_path):
         pass
 
 
@@ -126,6 +110,82 @@ def test_dispatch_failure_rolls_back_and_releases_grant(tmp_path, monkeypatch, k
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("change", ["claimed", "cancelled", "updated"])
+def test_dispatch_rejects_stale_selection_without_leaking_grant(tmp_path, change):
+    case, _ = make_case(tmp_path)
+    eid = case.create_engagement("test", scope())
+    tid = case.tasks.create(eid, TaskSpec(type="test.noop", objective="test"))
+    job = ReasonJob(instruction="test")
+    case.tasks.transition(tid, TaskState.READY, pending_job=job.model_dump())
+    scheduler = case.scheduler()
+    plan = scheduler.select()
+
+    with open_workspace(case.home) as other:
+        tasks = TaskRegistry(other.db)
+        if change == "claimed":
+            assert tasks.claim_ready(
+                tid,
+                expected_updated_at=plan.task["updated_at"],
+                reason="other owner",
+                lease_owner="other",
+                lease_expires_at=100,
+            )
+        elif change == "cancelled":
+            tasks.request_cancel(tid)
+        else:
+            other.db.execute(
+                "UPDATE tasks SET priority=?, updated_at=? WHERE id=?",
+                (1, plan.task["updated_at"] + 1, tid),
+            )
+
+    async def scenario():
+        assert not scheduler.dispatch(plan)
+        assert not scheduler.running
+        assert scheduler.governor.reasoning == scheduler.governor.processes == 0
+
+    asyncio.run(scenario())
+    task = case.tasks.get(tid)
+    if change == "claimed":
+        assert task["state"] == "running"
+        assert task["lease_owner"] == "other"
+        events = case.db.all(
+            "SELECT seq FROM events WHERE task_id=? AND kind='task.state' AND json_extract(data,'$.to')='running'",
+            (tid,),
+        )
+        assert len(events) == 1
+    else:
+        assert task["state"] == "ready"
+
+
+def test_expired_selection_is_rejected_and_promoted_to_failed(tmp_path):
+    case, _ = make_case(tmp_path)
+    eid = case.create_engagement("test", scope())
+    tid = case.tasks.create(eid, TaskSpec(type="test.noop", objective="test"))
+    job = ReasonJob(instruction="test")
+    case.tasks.transition(tid, TaskState.READY, pending_job=job.model_dump(), deadline_at=0)
+    scheduler = case.scheduler()
+    plan = scheduler.select()
+
+    async def scenario():
+        assert not scheduler.dispatch(plan)
+        assert not scheduler.running
+        assert scheduler.governor.reasoning == 0
+        scheduler.promote()
+
+    asyncio.run(scenario())
+    assert case.tasks.get(tid)["state"] == "failed"
+
+
+def test_scheduler_and_migration_share_kernel_lock(tmp_path):
+    case, _ = make_case(tmp_path)
+    with workspace_lock(case.home):
+        with pytest.raises(SchedulerLocked):
+            initialize_workspace(case.home)
+        with pytest.raises(SchedulerLocked):
+            asyncio.run(case.scheduler().run())
+    initialize_workspace(case.home)
+
+
 @pytest.mark.parametrize("stop", ["cancel", "failure"])
 def test_run_drains_jobs_releases_slots_and_closes_adapters(tmp_path, monkeypatch, stop):
     case, _ = make_case(tmp_path)
@@ -172,7 +232,7 @@ def test_run_drains_jobs_releases_slots_and_closes_adapters(tmp_path, monkeypatc
                 await task
         assert case.tasks.get(tid)["state"] == "cancelled"
         assert order == ["drained", "closed"]
-        with workspace_lock(scheduler.lock_path):
+        with workspace_lock(scheduler.workspace_path):
             pass
         with pytest.raises(RuntimeError, match="single-use"):
             await scheduler.run()
@@ -224,5 +284,5 @@ def test_adapter_cleanup_failure_still_closes_remaining_adapters_and_unlocks(tmp
     with pytest.raises(RuntimeError, match="close failed"):
         asyncio.run(scheduler.run())
     assert closed == ["broken", "first"]
-    with workspace_lock(scheduler.lock_path):
+    with workspace_lock(scheduler.workspace_path):
         pass

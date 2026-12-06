@@ -153,6 +153,39 @@ class TaskRegistry:
             args.append(engagement_id)
         return [_decode(r) for r in self.db.all(q + " ORDER BY created_at", tuple(args))]
 
+    def claim_ready(
+        self,
+        task_id: str,
+        *,
+        expected_updated_at: float,
+        reason: str,
+        lease_owner: str,
+        lease_expires_at: float,
+    ) -> bool:
+        """Claim an unchanged READY task and journal the transition atomically."""
+        with self.db:
+            # BEGIN IMMEDIATE excludes competing writers until the claim commits.
+            row = self.db.one(
+                "SELECT state, updated_at, cancel_requested, deadline_at FROM tasks WHERE id=?",
+                (task_id,),
+            )
+            if (
+                row is None
+                or row["state"] != TaskState.READY
+                or row["updated_at"] != expected_updated_at
+                or row["cancel_requested"]
+                or (row["deadline_at"] is not None and time.time() > row["deadline_at"])
+            ):
+                return False
+            self.transition(
+                task_id,
+                TaskState.RUNNING,
+                reason=reason,
+                lease_owner=lease_owner,
+                lease_expires_at=lease_expires_at,
+            )
+            return True
+
     def transition(self, task_id: str, new: TaskState, *, reason: str = "", **fields: Any) -> None:
         with self.db:
             row = self.db.one("SELECT state, engagement_id FROM tasks WHERE id=?", (task_id,))

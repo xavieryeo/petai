@@ -78,7 +78,7 @@ def build_scheduler(
     )
     return Scheduler(
         config=config.scheduler,
-        lock_path=workspace.home / "scheduler.lock",
+        workspace_path=workspace.home,
         db=db,
         tasks=tasks,
         governor=governor,

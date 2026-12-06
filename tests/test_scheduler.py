@@ -176,9 +176,9 @@ def test_cancel_cascades(tmp_path):
 def test_scheduler_lock(tmp_path):
     rt, _ = make_case(tmp_path)
     with (
-        workspace_lock(rt.home / "scheduler.lock"),
+        workspace_lock(rt.home),
         pytest.raises(SchedulerLocked),
-        workspace_lock(rt.home / "scheduler.lock"),
+        workspace_lock(rt.home),
     ):
         pytest.fail("lock unexpectedly acquired")
 
