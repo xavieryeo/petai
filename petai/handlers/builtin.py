@@ -41,7 +41,7 @@ async def port_scan(ctx: StepContext):
             return Fail(f"scan denied by policy: {last['denied']}")
         if last["status"] != "completed":
             return Fail(f"nmap {last['status']}: {last.get('error') or last.get('exit_code')}")
-        services = parse_nmap(ctx.rt.artifacts.read_text(last["stdout_artifact"]))
+        services = parse_nmap(ctx.artifacts.read_text(last["stdout_artifact"]))
         children = []
         for svc in services:
             ctx.observe(
@@ -238,7 +238,7 @@ REVIEW_SCHEMA = {
 
 @handler("review.finding")
 async def review_finding(ctx: StepContext):
-    kb = ctx.rt.knowledge
+    kb = ctx.observations
     obs_id = ctx.params["observation_id"]
     if ctx.last is None:
         problems = kb.verify(obs_id)
@@ -250,7 +250,7 @@ async def review_finding(ctx: StepContext):
             {
                 "artifact_id": e["artifact_id"],
                 "selector": e["selector"],
-                "excerpt": ctx.rt.artifacts.excerpt(e["artifact_id"], e["selector"]),
+                "excerpt": ctx.artifacts.excerpt(e["artifact_id"], e["selector"]),
             }
             for e in kb.evidence_for(obs_id)
         ]
@@ -278,11 +278,10 @@ async def review_finding(ctx: StepContext):
 
 @handler("report.draft")
 async def report_draft(ctx: StepContext):
-    eid = ctx.task["engagement_id"]
-    kb = ctx.rt.knowledge
+    kb = ctx.observations
     statuses = ("validated",) if ctx.params.get("validated_only") else ("validated", "observed", "candidate")
-    findings = kb.query(eid, kind="finding", statuses=statuses)
-    services = kb.query(eid, kind="service", statuses=("observed", "validated"))
+    findings = kb.query(kind="finding", statuses=statuses)
+    services = kb.query(kind="service", statuses=("observed", "validated"))
     if ctx.last is None and findings and ctx.params.get("use_model", True):
         return ReasonJob(
             instruction=(
@@ -302,14 +301,5 @@ async def report_draft(ctx: StepContext):
             + "\n\n## Findings\n"
             + ("\n".join(f"- [{f['status']}] {f['statement']} ({f['id']})" for f in findings) or "None recorded.")
         )
-    art = ctx.rt.artifacts.put(
-        body,
-        type="report",
-        engagement_id=eid,
-        mime_type="text/markdown",
-        trust_level="model_output" if ctx.last else "runtime",
-    )
-    with ctx.rt.db:
-        for f in findings:
-            ctx.rt.artifacts.link(art, f["id"], "references")
+    art = ctx.write_report(body, [f["id"] for f in findings], model_output=bool(ctx.last))
     return Done({"report_artifact": art, "findings": len(findings)})

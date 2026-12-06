@@ -17,12 +17,13 @@ class Route:
 
 class ModelRouter:
     def __init__(self, config: Config, available: set[str]):
-        self.config = config
-        self.available = available  # providers with a registered adapter
+        self.provider = config.provider
+        self.providers = {name: pc.model_copy(deep=True) for name, pc in config.providers.items()}
+        self.available = set(available)  # providers with a registered adapter
 
     def candidates(self) -> list[Route]:
-        provider = self.config.provider
-        pc = self.config.providers.get(provider)
+        provider = self.provider
+        pc = self.providers.get(provider)
         if provider not in self.available or pc is None:
             return []
         return [Route(provider, pc.model, pc.effort)]

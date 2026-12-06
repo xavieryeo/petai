@@ -2,10 +2,10 @@ import json
 import time
 
 import pytest
-from conftest import make_rt, run, scope
+from conftest import make_case, run, scope
 
 from petai.models import Budget, ProviderError, TaskSpec, TaskState
-from petai.scheduler import Scheduler, SchedulerLocked
+from petai.run_lock import SchedulerLocked, workspace_lock
 
 
 def _states(rt):
@@ -13,7 +13,7 @@ def _states(rt):
 
 
 def test_dag_dependencies_and_blocking(tmp_path):
-    rt, _ = make_rt(tmp_path)
+    rt, _ = make_case(tmp_path)
     eid = rt.create_engagement("e", scope())
     a = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="a"))
     b = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="b", dependencies=[a]))
@@ -35,7 +35,7 @@ def test_dag_dependencies_and_blocking(tmp_path):
 
 
 def test_fairness_across_targets_and_slot_limits(tmp_path):
-    rt, fake = make_rt(
+    rt, fake = make_case(
         tmp_path, responder=lambda r: "ok", delay=0.05, slots=3, global_reasoning=3, reasoning_per_target=2
     )
     eid = rt.create_engagement("e", scope())
@@ -58,7 +58,7 @@ def test_fairness_across_targets_and_slot_limits(tmp_path):
 
 
 def test_provider_slot_limit(tmp_path):
-    rt, fake = make_rt(
+    rt, fake = make_case(
         tmp_path, responder=lambda r: "ok", delay=0.05, slots=2, global_reasoning=5, reasoning_per_target=5
     )
     eid = rt.create_engagement("e", scope())
@@ -69,11 +69,11 @@ def test_provider_slot_limit(tmp_path):
 
 
 def test_priority_and_aging(tmp_path):
-    rt, _ = make_rt(tmp_path)
+    rt, _ = make_case(tmp_path)
     eid = rt.create_engagement("e", scope())
     low = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="low", priority=10))
     high = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="high", priority=50))
-    sched = Scheduler(rt)
+    sched = rt.scheduler()
     sched.promote()
     assert sched.select().task["id"] == high
     # Age the low-priority task by 10 minutes: 10 + 5*10 = 60 > 50
@@ -82,7 +82,7 @@ def test_priority_and_aging(tmp_path):
 
 
 def test_idempotency_key(tmp_path):
-    rt, _ = make_rt(tmp_path)
+    rt, _ = make_case(tmp_path)
     eid = rt.create_engagement("e", scope())
     a = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="x", idempotency_key="k"))
     b = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="x", idempotency_key="k"))
@@ -96,7 +96,7 @@ def test_malformed_response_bounded_correction(tmp_path):
         calls.append(req)
         return "not json" if len(calls) == 1 else {"verdict": "validated", "rationale": "fine"}
 
-    rt, _ = make_rt(tmp_path, responder=responder)
+    rt, _ = make_case(tmp_path, responder=responder)
     eid = rt.create_engagement("e", scope())
     art = rt.artifacts.put("line1\nline2\n", type="command_output", engagement_id=eid)
     obs = rt.knowledge.add_observation(
@@ -114,28 +114,28 @@ def test_malformed_response_bounded_correction(tmp_path):
     [("quota_exhausted", 3600, 0), ("auth", None, 0), ("rate_limited", 45, 1)],
 )
 def test_provider_errors_pause_with_appropriate_retry_charge(tmp_path, kind, retry_after_s, retries):
-    rt, _ = make_rt(tmp_path, responder=lambda r: ProviderError(kind, "provider error", retry_after_s))
+    rt, _ = make_case(tmp_path, responder=lambda r: ProviderError(kind, "provider error", retry_after_s))
     eid = rt.create_engagement("e", scope())
     t = rt.tasks.create(eid, TaskSpec(type="test.think", objective="x"))
     run(rt, max_provider_wait_s=0)
     task = rt.tasks.get(t)
     assert task["state"] == "ready"
     assert task["usage"]["retries"] == retries
-    assert rt.governor.provider_paused("fake")[0]
+    assert rt.provider_state.provider_paused("fake")[0]
 
 
 def test_transient_errors_retry_then_fail(tmp_path):
-    rt, fake = make_rt(tmp_path, responder=lambda r: ProviderError("unavailable", "service error"))
+    rt, fake = make_case(tmp_path, responder=lambda r: ProviderError("unavailable", "service error"))
     eid = rt.create_engagement("e", scope())
     t = rt.tasks.create(eid, TaskSpec(type="test.think", objective="x", budget=Budget(max_retries=2)))
     run(rt, max_provider_wait_s=0)
     assert rt.tasks.get(t)["state"] == "failed"
     assert len(fake.calls) == 3
-    assert not rt.governor.provider_paused("fake")[0]
+    assert not rt.provider_state.provider_paused("fake")[0]
 
 
 def test_recovery_after_crash(tmp_path):
-    rt, _ = make_rt(tmp_path)
+    rt, _ = make_case(tmp_path)
     eid = rt.create_engagement("e", scope())
     t = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="x"))
     rt.tasks.transition(t, TaskState.READY)
@@ -146,7 +146,7 @@ def test_recovery_after_crash(tmp_path):
 
 
 def test_orphaned_non_idempotent_exec_goes_to_dead_letter(tmp_path):
-    rt, _ = make_rt(tmp_path)
+    rt, _ = make_case(tmp_path)
     eid = rt.create_engagement("e", scope())
     t = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="x"))
     rt.tasks.transition(t, TaskState.READY)
@@ -163,7 +163,7 @@ def test_orphaned_non_idempotent_exec_goes_to_dead_letter(tmp_path):
 
 
 def test_cancel_cascades(tmp_path):
-    rt, _ = make_rt(tmp_path)
+    rt, _ = make_case(tmp_path)
     eid = rt.create_engagement("e", scope())
     p = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="p"))
     c = rt.tasks.create(eid, TaskSpec(type="test.noop", objective="c"), parent_id=p)
@@ -174,15 +174,17 @@ def test_cancel_cascades(tmp_path):
 
 
 def test_scheduler_lock(tmp_path):
-    rt, _ = make_rt(tmp_path)
-    s1 = Scheduler(rt)
-    s1.acquire_lock()
-    with pytest.raises(SchedulerLocked):
-        Scheduler(rt).acquire_lock()
+    rt, _ = make_case(tmp_path)
+    with (
+        workspace_lock(rt.home / "scheduler.lock"),
+        pytest.raises(SchedulerLocked),
+        workspace_lock(rt.home / "scheduler.lock"),
+    ):
+        pytest.fail("lock unexpectedly acquired")
 
 
 def test_active_targets_admission(tmp_path):
-    rt, _ = make_rt(
+    rt, _ = make_case(
         tmp_path, responder=lambda r: "ok", delay=0.05, active_targets=2, global_reasoning=4, reasoning_per_target=1
     )
     eid = rt.create_engagement("e", scope())

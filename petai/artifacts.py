@@ -33,7 +33,6 @@ class ArtifactStore:
     def __init__(self, db: Database, root: Path):
         self.db = db
         self.root = Path(root)
-        (self.root / "sha256").mkdir(parents=True, exist_ok=True)
 
     # -- blobs ----------------------------------------------------------
     def _put_blob(self, content: bytes, mime_type: str) -> str:

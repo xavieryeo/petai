@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from conftest import make_rt, run, scope
+from conftest import make_case, run, scope
 
 from petai.artifacts import EvidenceError
 from petai.handlers import REGISTRY, builtin
@@ -27,7 +27,7 @@ def test_policy_scope():
 
 
 def test_artifacts_dedup_and_evidence(tmp_path):
-    rt, _ = make_rt(tmp_path)
+    rt, _ = make_case(tmp_path)
     eid = rt.create_engagement("e", scope())
     a1 = rt.artifacts.put("a\nb\nc\n", type="command_output", engagement_id=eid)
     a2 = rt.artifacts.put("a\nb\nc\n", type="command_output", engagement_id=eid)
@@ -97,7 +97,7 @@ def test_investigate_loop_with_exec_and_evidence(tmp_path):
             "next_action": {"type": "done", "summary": "done"},
         }
 
-    rt, fake = make_rt(tmp_path, responder=responder)
+    rt, fake = make_case(tmp_path, responder=responder)
     eid = rt.create_engagement("e", scope())
     tgt = rt.add_target(eid, "10.0.0.9")
     t = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="look", target_id=tgt))
@@ -125,7 +125,7 @@ def test_policy_denial_and_approval_gate(tmp_path):
             return {"observations": [], "next_action": {"type": "exec", "argv": ["true"]}}
         return {"observations": [], "next_action": {"type": "done"}}
 
-    rt, _ = make_rt(tmp_path, responder=responder)
+    rt, _ = make_case(tmp_path, responder=responder)
     eid = rt.create_engagement("e", scope(approval_required=["true"]))
     t = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="x"))
     run(rt)
@@ -139,7 +139,7 @@ def test_policy_denial_and_approval_gate(tmp_path):
 
 
 def test_port_scan_spawns_triage(tmp_path, monkeypatch):
-    rt, _ = make_rt(tmp_path, responder=lambda r: {"observations": [], "next_action": {"type": "done"}})
+    rt, _ = make_case(tmp_path, responder=lambda r: {"observations": [], "next_action": {"type": "done"}})
     eid = rt.create_engagement("e", scope(allowed_tools=["cat"]))
     tgt = rt.add_target(eid, "10.0.0.1")
     xml = tmp_path / "scan.xml"
@@ -166,7 +166,7 @@ def test_port_scan_spawns_triage(tmp_path, monkeypatch):
 
 
 def test_governor_per_service_cap(tmp_path):
-    rt, _ = make_rt(tmp_path, processes_per_service=1, process_slots=4, processes_per_target=4)
+    rt, _ = make_case(tmp_path, processes_per_service=1, process_slots=4, processes_per_target=4)
     g = rt.governor
     svc = "TGT-0001:tcp/80"
     grant = g.acquire_process("TGT-0001", svc)

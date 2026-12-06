@@ -9,13 +9,29 @@ task waits.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import Any, Protocol
 
 from ..models import ExecJob, ReasonJob, TaskSpec
 
-if TYPE_CHECKING:
-    from ..runtime import Runtime
+
+class ArtifactReader(Protocol):
+    def read_text(self, artifact_id: str) -> str: ...
+    def excerpt(self, artifact_id: str, selector: dict) -> str: ...
+
+
+class Observations(Protocol):
+    def add(self, statement: str, **kw: Any) -> str: ...
+    def get(self, observation_id: str) -> dict: ...
+    def query(self, **kw: Any) -> list[dict]: ...
+    def evidence_for(self, observation_id: str) -> list[dict]: ...
+    def verify(self, observation_id: str) -> list[str]: ...
+    def set_status(self, observation_id: str, status: str, *, actor: str, reason: str = "") -> None: ...
+
+
+class ReportWriter(Protocol):
+    def __call__(self, body: str, findings: list[str], *, model_output: bool) -> str: ...
 
 
 @dataclass
@@ -40,29 +56,24 @@ StepOutcome = Done | Fail | Wait | ReasonJob | ExecJob
 
 @dataclass
 class StepContext:
-    rt: "Runtime"
     task: dict[str, Any]
     checkpoint: dict[str, Any]  # mutable; persisted after the step
     last: dict[str, Any] | None  # result of the previous job, if any
+    target: dict[str, Any] | None
+    artifacts: ArtifactReader
+    observations: Observations
+    children: Callable[[TaskSpec], str]
+    write_report: ReportWriter
 
     @property
     def params(self) -> dict[str, Any]:
         return self.task["params"]
 
-    @property
-    def target(self) -> dict[str, Any] | None:
-        if not self.task["target_id"]:
-            return None
-        return dict(self.rt.db.one("SELECT * FROM targets WHERE id=?", (self.task["target_id"],)))
-
     def spawn(self, spec: TaskSpec) -> str:
-        return self.rt.tasks.create(self.task["engagement_id"], spec, parent_id=self.task["id"])
+        return self.children(spec)
 
     def observe(self, statement: str, **kw: Any) -> str:
-        kw.setdefault("target_id", self.task["target_id"])
-        return self.rt.knowledge.add_observation(
-            engagement_id=self.task["engagement_id"], task_id=self.task["id"], statement=statement, **kw
-        )
+        return self.observations.add(statement, **kw)
 
 
 Handler = Callable[[StepContext], Awaitable[StepOutcome]]

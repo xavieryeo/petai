@@ -8,20 +8,59 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 
 | Engine | Module | Responsibility |
 | --- | --- | --- |
+| Workspace | `petai/workspace.py` | Paths, loaded configuration and one scoped database connection; explicit initialization and migration |
+| Composition | `petai/bootstrap.py`, `petai/cli.py` | Construct only the services needed by a command; build a fresh scheduler for each run |
+| Engagements / approvals | `petai/engagements.py`, `petai/approvals.py` | Scope, targets and durable human decisions |
 | Task registry | `petai/tasks.py` | Persistent DAG, materialised ancestry paths, state machine, idempotency keys |
-| Scheduler | `petai/scheduler.py` | DAG readiness → smooth weighted round robin across targets → priority + aging → admission. Leases, recovery, cancellation, deadlines, journalled decisions |
-| Resource governor | `petai/governor.py` | Global / per-provider / per-target reasoning slots, process slots, quota vs throttle handling |
+| Scheduler | `petai/scheduler.py` | DAG readiness → smooth weighted round robin across targets → priority + aging → admission. Run lock, leases, cancellation, deadlines, journalled decisions |
+| Job coordinator | `petai/jobs.py` | Dispatch to runners and apply outcomes through the task state machine, including retries and budgets |
+| Reasoning runner | `petai/reasoning.py` | Use the admitted route, assemble prompts, invoke providers and record context, responses and provenance |
+| Recovery | `petai/recovery.py` | Reconcile abandoned tasks under the scheduler lock |
+| Resource governor | `petai/governor.py` | Run-local global / per-provider / per-target slots and individually tracked grants |
+| Provider state | `petai/provider_state.py` | Durable pause/resume state, quota vs throttle handling; independent of scheduler counters |
 | Model router | `petai/router.py` | One shared model and reasoning effort for every LLM workload |
 | Policy engine | `petai/policy.py` | Scope (IP/CIDR/hostname globs), tool allowlist, denied args, time window, human approval gates |
-| Executor | `petai/executor.py` | argv only (no shell), deadlines, process-group kill, output → immutable artifacts |
+| Executor | `petai/executor.py`, `petai/authorization.py` | Revalidate authorized requests at execution, own child processes, deadlines, process-group kill, output → immutable artifacts |
 | Artifact engine | `petai/artifacts.py` | Content-addressed blobs (sha256), typed nodes and edges, recursive lineage |
 | Knowledge engine | `petai/knowledge.py` | Versioned observations, evidence by line/byte range with excerpt hashes, verification |
 | Context engine | `petai/context.py` | Per-invocation bundle (ancestry, live observations, full numbered output and evidence), persisted as an artifact |
 | Providers | `petai/providers/` | Claude through the Claude Agent SDK (native Claude Code login, built-in tools disabled), fake for tests |
 
-**Handlers** (`petai/handlers/`) are cheap step functions. They never call a model or run a process directly. They return the next job they need (`ReasonJob`, `ExecJob`, `Wait`, `Done`, `Fail`), and the scheduler admits it against the governor. No slot is held while a task waits: this is cooperative multitasking at task level. Models propose actions as structured output, and only the runtime executes them, after a policy check.
+**Handlers** (`petai/handlers/`) are cheap step functions. They receive task-local data and capabilities for reading artifacts, recording observations, submitting children, and writing reports. They return the next job they need (`ReasonJob`, `ExecJob`, `Wait`, `Done`, `Fail`), and the scheduler admits it against the governor. No slot is held while a task waits: this is cooperative multitasking at task level. Models propose actions as structured output; the executor rechecks the current scope, task status, budget, and exact approval before starting a process. Approvals apply to one execution of their recorded action.
+
+`Workspace` has only `home`, `config`, and `db`. The former `Runtime` API and `StepContext.rt` have been removed. Components receive explicit dependencies; no component looks up services through the workspace. These Python boundaries prevent accidental access, but do not sandbox hostile handlers or subprocesses.
 
 Storage: `state.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutable blobs), `exports/` (generated Markdown).
+
+### Workspace and run lifecycle
+
+`petai init` creates a workspace or explicitly migrates an existing one. Stop the scheduler before upgrading: initialization and scheduling share an exclusive lock. All other commands open existing state and validate the schema. Inspection commands use SQLite read-only connections and do not initialize schema or artifact directories. Export writes generated notes, while reading workspace state through a read-only connection.
+
+A run acquires the lock, recovers abandoned tasks, activates provider adapters, and starts admission. On exit it drains or cancels jobs, releases grants, closes owned process and adapter resources, then releases the lock. The caller closes the workspace connection. A `Scheduler` is single-use; each call to `build_scheduler` creates fresh admission counters. Provider pauses persist across runs. Operator shutdown still cancels running tasks; task deadlines still fail them.
+
+For Python callers:
+
+```python
+from pathlib import Path
+
+from petai.bootstrap import build_scheduler
+from petai.tasks import TaskRegistry
+from petai.workspace import initialize_workspace, open_workspace
+
+home = Path("engagement")
+initialize_workspace(home)  # explicit setup/upgrade, not part of normal opens
+
+with open_workspace(home, read_only=True) as ws:
+    tasks = TaskRegistry(ws.db).list()
+
+
+async def run():
+    with open_workspace(home) as ws:
+        scheduler = build_scheduler(ws, fake=True)
+        return await scheduler.run()
+```
+
+`build_scheduler(ws, factories={...})` activates adapters after recovery and closes adapters that expose `aclose()`, including when activation or execution fails. `providers={...}` accepts borrowed adapter instances for callers that manage their lifecycle. Fake configuration is resolved on a copy before composition; workspace configuration remains unchanged.
 
 ## Quick start
 
@@ -67,9 +106,9 @@ The configured provider is always enabled. PETAI imposes no per-invocation timeo
 
 PETAI sends context without token budgets, excerpt truncation, or observation/execution count caps, and captures full command output. Claude SDK calls have no PETAI turn cap. The SDK and model's own limits still apply. Legacy `context_token_budget` and `max_output_bytes` settings are ignored and can be removed. Command output is collected in memory before being stored as an artifact.
 
-`slots` limits simultaneous calls. Ordinary provider failures use the task's retry budget. Rate-limit responses, exhausted quotas, and authentication errors pause the provider. Legacy `circuit_breaker_failures` and `circuit_breaker_cooldown_s` settings are ignored and can be removed; existing circuit-breaker pauses are cleared when the workspace opens.
+`slots` limits simultaneous calls. Ordinary provider failures use the task's retry budget. Rate-limit responses, exhausted quotas, and authentication errors pause the provider. Legacy `circuit_breaker_failures` and `circuit_breaker_cooldown_s` settings are ignored and can be removed; existing circuit-breaker pauses are cleared during explicit migration with `petai init`.
 
-Model and effort are included in the invocation context artifacts and the events shown by `petai explain`. Metrics group invocations by model. `petai init` writes these defaults for new workspaces. Existing databases migrate automatically when opened, preserving tasks, invocation records, evidence, and the event journal. For an older configuration, remove `provider_order`, `[task_providers]`, and other provider sections, and replace the `models` map with `model = "claude-opus-4-6"` under `[providers.claude]`.
+Model and effort are included in the invocation context artifacts and the events shown by `petai explain`. Metrics group invocations by model. `petai init` writes these defaults for new workspaces and migrates existing databases, preserving tasks, invocation records, evidence, and the event journal. Normal opens reject incompatible schemas without migrating them. For an older configuration, remove `provider_order`, `[task_providers]`, and other provider sections, and replace the `models` map with `model = "claude-opus-4-6"` under `[providers.claude]`.
 
 ## Development
 
@@ -94,5 +133,6 @@ uv run --locked ruff format --check .  # verify formatting without changing file
 
 - The concurrency limits in `petai.toml` are starting hypotheses. Subscription allowance is the real constraint: running more sessions concurrently gives no more capacity.
 - When an allowance is exhausted, the provider is paused until it resets rather than retried. On an auth failure it stays paused until `petai provider resume <name>`.
-- On restart, any orphaned non-idempotent command goes to `dead_letter` instead of being re-run.
+- On restart, orphaned non-idempotent commands go to `dead_letter`. Execution records do not include a verifiable process identity, so recovery never signals their persisted PIDs. An orphan with a live PID also goes to `dead_letter` for operator reconciliation, even if the job is idempotent.
+- Cancellation and command timeouts kill and reap owned process groups and preserve available output as execution evidence. Output remains collected in memory without a size cap.
 - Not yet built: adaptive (AIMD) concurrency, usage-aware admission, OpenTelemetry export, Claude session resume across invocations.

@@ -7,9 +7,11 @@ import asyncio
 import os
 import signal
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 
 from .artifacts import ArtifactStore
+from .authorization import AuthorizedExecution, ExecutionAuthorization
 from .db import Database, dumps
 
 
@@ -25,9 +27,11 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, db: Database, artifacts: ArtifactStore):
+    def __init__(self, db: Database, artifacts: ArtifactStore, authorization: ExecutionAuthorization):
         self.db = db
         self.artifacts = artifacts
+        self.authorization = authorization
+        self._processes: dict[int, asyncio.subprocess.Process] = {}
 
     def record_denied(
         self, *, task_id: str, engagement_id: str, target_id: str | None, argv: list[str], purpose: str, reason: str
@@ -47,17 +51,13 @@ class Executor:
             )
         return ex_id
 
-    async def run(
-        self,
-        *,
-        task_id: str,
-        engagement_id: str,
-        target_id: str | None,
-        argv: list[str],
-        purpose: str,
-        timeout_s: float,
-    ) -> ExecResult:
+    async def run(self, request: AuthorizedExecution) -> ExecResult:
+        self.authorization.revalidate(request)
+        task_id, engagement_id, target_id = request.task_id, request.engagement_id, request.target_id
+        job = request.job
+        argv, purpose, timeout_s = job.argv, job.purpose, job.timeout_s
         with self.db:
+            self.authorization.consume(request)
             ex_id = self.db.next_id("EXEC")
             self.db.execute(
                 "INSERT INTO executions(id, task_id, engagement_id, target_id, argv, purpose, status,"
@@ -67,40 +67,63 @@ class Executor:
             self.artifacts.add_node(ex_id, "execution", engagement_id, {"argv": argv, "purpose": purpose})
             self.artifacts.link(task_id, ex_id, "performed")
         start = time.time()
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        with self.db:
-            self.db.execute(
-                "UPDATE executions SET status='running', pid=?, started_at=? WHERE id=?", (proc.pid, start, ex_id)
-            )
-            self.db.event(
-                "exec.started",
-                {"execution": ex_id, "pid": proc.pid, "argv": argv},
-                task_id=task_id,
-                engagement_id=engagement_id,
-            )
+        proc = None
+        cancelled = False
         status, error = "completed", None
+        # Keep ownership if cancellation arrives while asyncio is spawning.
+        spawn = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        )
         try:
-            async with asyncio.timeout(timeout_s):
-                out, err = await proc.communicate()
-        except TimeoutError:
-            self._kill(proc)
-            await proc.wait()
-            out, err, status, error = b"", b"", "killed", f"deadline {timeout_s}s exceeded"
-        except asyncio.CancelledError:
-            self._kill(proc)
-            await proc.wait()
+            try:
+                proc = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                proc = await spawn
+                raise
+            self._processes[proc.pid] = proc
             with self.db:
                 self.db.execute(
-                    "UPDATE executions SET status='killed', finished_at=?, error=? WHERE id=?",
-                    (time.time(), "cancelled", ex_id),
+                    "UPDATE executions SET status='running', pid=?, started_at=? WHERE id=?", (proc.pid, start, ex_id)
+                )
+                self.db.event(
+                    "exec.started",
+                    {"execution": ex_id, "pid": proc.pid, "argv": argv},
+                    task_id=task_id,
+                    engagement_id=engagement_id,
+                )
+            output = asyncio.create_task(proc.communicate())
+            try:
+                async with asyncio.timeout(timeout_s):
+                    out, err = await asyncio.shield(output)
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                self._kill(proc)
+                out, err = await output
+                status, error = "killed", "cancelled" if cancelled else f"deadline {timeout_s}s exceeded"
+        except BaseException as exc:
+            if proc is not None:
+                self._kill(proc)
+                await proc.communicate()
+            with self.db:
+                self.db.execute(
+                    "UPDATE executions SET status=?, finished_at=?, error=? WHERE id=?",
+                    (
+                        "killed" if isinstance(exc, asyncio.CancelledError) else "failed",
+                        time.time(),
+                        str(exc) or "cancelled",
+                        ex_id,
+                    ),
                 )
             raise
+        finally:
+            if proc is not None:
+                self._processes.pop(proc.pid, None)
         stdout_art = self.artifacts.put(
             out,
             type="command_output",
@@ -136,14 +159,21 @@ class Executor:
                 task_id=task_id,
                 engagement_id=engagement_id,
             )
+        if cancelled:
+            raise asyncio.CancelledError
         return ExecResult(ex_id, status, proc.returncode, stdout_art, stderr_art, dur, error)
+
+    async def aclose(self) -> None:
+        processes = list(self._processes.values())
+        for proc in processes:
+            self._kill(proc)
+        await asyncio.gather(*(proc.wait() for proc in processes))
+        self._processes.clear()
 
     @staticmethod
     def _kill(proc: asyncio.subprocess.Process) -> None:
-        try:
+        with suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
 
 
 def pid_alive(pid: int | None) -> bool:

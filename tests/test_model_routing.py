@@ -1,9 +1,10 @@
+import asyncio
 import json
 import tomllib
 
 import claude_agent_sdk
 import pytest
-from conftest import run, scope
+from conftest import WorkspaceCase, run, scope
 
 from petai.cli import main
 from petai.config import Config, ProviderConfig
@@ -11,9 +12,7 @@ from petai.models import ModelResponse, ReasonJob, TaskSpec, TaskState
 from petai.observe import metrics
 from petai.providers import build_providers
 from petai.providers.fake import FakeProvider
-from petai.router import ModelRouter
-from petai.runtime import Runtime
-from petai.scheduler import Scheduler
+from petai.router import ModelRouter, Route
 
 WORKLOADS = ["agent.investigate", "review.finding", "report.draft", "custom.reasoning"]
 
@@ -32,7 +31,7 @@ def test_reasoning_waits_for_claude(tmp_path, task_type, blocked_by):
     config.providers["claude"].slots = 1
     # A registered test adapter must never become an automatic fallback.
     config.providers["fake"] = ProviderConfig(model="fake")
-    rt = Runtime(tmp_path, config, {"claude": FakeProvider(), "fake": FakeProvider()})
+    rt = WorkspaceCase(tmp_path, config, {"claude": FakeProvider(), "fake": FakeProvider()})
     eid = rt.create_engagement("test", scope())
     tid = rt.tasks.create(eid, TaskSpec(type=task_type, objective="test routing"))
     rt.tasks.transition(tid, TaskState.READY, pending_job=ReasonJob(instruction="test").model_dump())
@@ -40,19 +39,19 @@ def test_reasoning_waits_for_claude(tmp_path, task_type, blocked_by):
     if blocked_by == "slots":
         grant = rt.governor.acquire_reasoning(None, "claude")
     elif blocked_by == "pause":
-        rt.governor.pause_provider("claude", 60, "test pause")
+        rt.provider_state.pause_provider("claude", 60, "test pause")
     else:
         rt.router.available.remove("claude")
 
     assert rt.governor.can_reason(None, "fake")[0]
-    sched = Scheduler(rt)
+    sched = rt.scheduler()
     assert sched.select() is None
     assert rt.tasks.get(tid)["state"] == "ready"
 
     if blocked_by == "slots":
         rt.governor.release(grant)
     elif blocked_by == "pause":
-        rt.governor.resume_provider("claude")
+        rt.provider_state.resume_provider("claude")
     else:
         rt.router.available.add("claude")
     plan = sched.select()
@@ -71,14 +70,14 @@ def test_router_uses_scalar_model_configuration():
 
 
 def test_retired_provider_pause_does_not_keep_scheduler_waiting(tmp_path):
-    rt = Runtime(tmp_path, Config(), build_providers(["claude"]))
+    rt = WorkspaceCase(tmp_path, Config(), build_providers(["claude"]))
     eid = rt.create_engagement("test", scope())
     tid = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="Pending work"))
     rt.tasks.transition(tid, TaskState.READY, pending_job=ReasonJob(instruction="test").model_dump())
-    rt.governor.pause_provider("retired-provider", 60, "old allowance exhausted")
-    sched = Scheduler(rt)
+    rt.provider_state.pause_provider("retired-provider", 60, "old allowance exhausted")
+    sched = rt.scheduler()
     assert not sched._worth_waiting(600)
-    rt.governor.pause_provider("claude", 60, "current allowance exhausted")
+    rt.provider_state.pause_provider("claude", 60, "current allowance exhausted")
     assert sched._worth_waiting(600)
     rt.close()
 
@@ -87,7 +86,7 @@ def test_investigation_review_report_through_claude_adapter(tmp_path, monkeypatc
     claude_options = []
     report_text = "# Assessment report\n\nEvidence reviewed."
     config = Config()
-    rt = Runtime(tmp_path, config, build_providers(["claude"]))
+    rt = WorkspaceCase(tmp_path, config, build_providers(["claude"]))
     eid = rt.create_engagement("test", scope())
     artifact = rt.artifacts.put("Test finding evidence\n", type="command_output", engagement_id=eid)
     finding = {
@@ -168,7 +167,7 @@ def test_investigation_review_report_through_claude_adapter(tmp_path, monkeypatc
         row = rt.db.one("SELECT context_artifact FROM invocations WHERE task_id=?", (tid,))
         context = json.loads(rt.artifacts.read_text(row["context_artifact"]))
         assert (context["model"], context["effort"]) == ("claude-opus-4-6", config.providers["claude"].effort)
-    assert metrics(rt)["invocations"]["by_model"] == {"claude-opus-4-6": 3}
+    assert metrics(rt.db)["invocations"]["by_model"] == {"claude-opus-4-6": 3}
     rt.close()
 
 
@@ -181,12 +180,34 @@ def test_fake_cli_overrides_shared_model(tmp_path, monkeypatch):
 
     monkeypatch.setattr(FakeProvider, "invoke", invoke)
     main(["--home", str(tmp_path), "init"])
-    rt = Runtime(tmp_path)
+    rt = WorkspaceCase(tmp_path)
     eid = rt.create_engagement("test", scope())
     tid = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="Dry run"))
     rt.close()
+
     main(["--home", str(tmp_path), "run", "--fake"])
-    rt = Runtime(tmp_path)
+    rt = WorkspaceCase(tmp_path)
     assert rt.tasks.get(tid)["state"] == "completed"
     assert len(calls) == 1 and calls[0].model == "fake"
     rt.close()
+
+
+def test_reasoning_runner_uses_supplied_route_and_leaves_transitions_to_coordinator(tmp_path):
+    fake = FakeProvider()
+    case = WorkspaceCase(tmp_path, Config(), {"fake": fake})
+    eid = case.create_engagement("test", scope())
+    tid = case.tasks.create(eid, TaskSpec(type="test.think", objective="test"))
+    runner = case.scheduler().jobs.reasoning
+    route = Route("fake", "chosen-at-admission", "max")
+
+    async def scenario():
+        async with runner.session():
+            return await runner.run(case.tasks.get(tid), ReasonJob(instruction="test"), route)
+
+    result = asyncio.run(scenario())
+    assert result.error is None
+    assert (fake.calls[0].model, fake.calls[0].effort) == (route.model, route.effort)
+    assert case.tasks.get(tid)["state"] == "pending"
+    assert case.tasks.get(tid)["usage"]["invocations"] == 0
+    invocation = case.db.one("SELECT * FROM invocations WHERE id=?", (result.invocation_id,))
+    assert invocation["model"] == route.model

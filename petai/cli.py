@@ -10,37 +10,29 @@ import sys
 import time
 from pathlib import Path
 
-from .config import Config, ProviderConfig
+from .approvals import ApprovalService
+from .artifacts import ArtifactStore
+from .bootstrap import build_scheduler
+from .db import Database, SchemaError
+from .engagements import EngagementService
+from .knowledge import KnowledgeBase
 from .models import Budget, TaskSpec
-from .observe import export_obsidian, metrics
+from .observe import explain, export_obsidian, metrics
 from .policy import Scope
-from .providers import build_providers
-from .providers.fake import FakeProvider
-from .router import ModelRouter
-from .runtime import Runtime
-from .scheduler import Scheduler
+from .provider_state import ProviderStateStore
+from .run_lock import SchedulerLocked
+from .tasks import TaskRegistry
+from .workspace import initialize_workspace, open_workspace
 
 
 def _home(args) -> Path:
     return Path(args.home or os.environ.get("PETAI_HOME", "./engagement")).resolve()
 
 
-def _rt(args, with_providers: bool = False):
-    home = _home(args)
-    if not (home / "state.db").exists() and args.cmd != "init":
-        sys.exit(f"no workspace at {home}; run `petai init` first")
-    config = Config.load(home / "petai.toml")
-    providers = {}
-    if with_providers:
-        names = [config.provider] if config.provider in config.providers else []
-        providers = build_providers(names)
-    return Runtime(home, config, providers)
-
-
-def _engagement(rt, args) -> str:
+def _engagement(db: Database, args) -> str:
     if getattr(args, "engagement", None):
         return args.engagement
-    rows = rt.db.all("SELECT id FROM engagements ORDER BY created_at DESC LIMIT 1")
+    rows = db.all("SELECT id FROM engagements ORDER BY created_at DESC LIMIT 1")
     if not rows:
         sys.exit("no engagement; run `petai engagement create`")
     return rows[0]["id"]
@@ -52,163 +44,182 @@ def _print(obj) -> None:
 
 def cmd_init(args):
     home = _home(args)
-    home.mkdir(parents=True, exist_ok=True)
-    cfg = home / "petai.toml"
-    if not cfg.exists():
-        cfg.write_text(Config().to_toml())
-    Runtime(home).close()
+    initialize_workspace(home)
     print(f"initialised workspace {home}")
 
 
 def cmd_engagement(args):
-    rt = _rt(args)
-    if args.action == "create":
-        scope = Scope.model_validate(json.loads(Path(args.scope).read_text()))
-        print(rt.create_engagement(args.name, scope))
-    elif args.action == "scope":
-        eid = _engagement(rt, args)
-        if args.scope:
-            rt.update_scope(eid, Scope.model_validate(json.loads(Path(args.scope).read_text())))
-        _print(rt.scope(eid).model_dump())
-    else:
-        _print([dict(r) for r in rt.db.all("SELECT id, name, created_at FROM engagements")])
+    with open_workspace(
+        _home(args), read_only=args.action == "list" or (args.action == "scope" and not args.scope)
+    ) as ws:
+        engagements = EngagementService(ws.db)
+        if args.action == "create":
+            scope = Scope.model_validate(json.loads(Path(args.scope).read_text()))
+            print(engagements.create_engagement(args.name, scope))
+        elif args.action == "scope":
+            eid = _engagement(ws.db, args)
+            if args.scope:
+                engagements.update_scope(eid, Scope.model_validate(json.loads(Path(args.scope).read_text())))
+            _print(engagements.scope(eid).model_dump())
+        else:
+            _print([dict(r) for r in ws.db.all("SELECT id, name, created_at FROM engagements")])
 
 
 def cmd_target(args):
-    rt = _rt(args)
-    eid = _engagement(rt, args)
-    if args.action == "add":
-        print(rt.add_target(eid, args.address, args.name, args.weight))
-    else:
-        _print([dict(r) for r in rt.db.all("SELECT * FROM targets WHERE engagement_id=?", (eid,))])
+    with open_workspace(_home(args), read_only=args.action == "list") as ws:
+        engagements = EngagementService(ws.db)
+        eid = _engagement(ws.db, args)
+        if args.action == "add":
+            print(
+                engagements.add_target(
+                    eid, args.address, args.name, args.weight, artifacts=ArtifactStore(ws.db, ws.home / "artifacts")
+                )
+            )
+        else:
+            _print([dict(r) for r in ws.db.all("SELECT * FROM targets WHERE engagement_id=?", (eid,))])
 
 
 def cmd_task(args):
-    rt = _rt(args)
-    eid = _engagement(rt, args)
-    if args.action == "add":
-        spec = TaskSpec(
-            type=args.type,
-            objective=args.objective or args.type,
-            target_id=args.target,
-            priority=args.priority,
-            dependencies=args.depends or [],
-            budget=Budget(
-                max_invocations=args.max_invocations, max_executions=args.max_executions, deadline_s=args.deadline
-            ),
-            params=json.loads(args.params) if args.params else {},
-            idempotency_key=args.key,
-        )
-        print(rt.tasks.create(eid, spec))
-    elif args.action == "cancel":
-        _print(rt.tasks.request_cancel(args.id))
-    elif args.action == "show":
-        _print(rt.tasks.get(args.id))
-    else:
-        for t in rt.tasks.list(engagement_id=eid):
-            indent = "  " * t["depth"]
-            print(
-                f"{indent}{t['id']}  {t['state']:<11} p{t['priority']:<3} {t['type']:<18} "
-                f"{t['target_id'] or '-':<9} {t['objective'][:70]}"
+    with open_workspace(_home(args), read_only=args.action in ("list", "show")) as ws:
+        tasks = TaskRegistry(ws.db)
+        eid = _engagement(ws.db, args)
+        if args.action == "add":
+            spec = TaskSpec(
+                type=args.type,
+                objective=args.objective or args.type,
+                target_id=args.target,
+                priority=args.priority,
+                dependencies=args.depends or [],
+                budget=Budget(
+                    max_invocations=args.max_invocations, max_executions=args.max_executions, deadline_s=args.deadline
+                ),
+                params=json.loads(args.params) if args.params else {},
+                idempotency_key=args.key,
             )
+            print(tasks.create(eid, spec))
+        elif args.action == "cancel":
+            _print(tasks.request_cancel(args.id))
+        elif args.action == "show":
+            _print(tasks.get(args.id))
+        else:
+            for t in tasks.list(engagement_id=eid):
+                indent = "  " * t["depth"]
+                print(
+                    f"{indent}{t['id']}  {t['state']:<11} p{t['priority']:<3} {t['type']:<18} "
+                    f"{t['target_id'] or '-':<9} {t['objective'][:70]}"
+                )
+
+
+async def run_workspace(args):
+    with open_workspace(_home(args)) as workspace:
+        scheduler = build_scheduler(workspace, fake=args.fake)
+        return await scheduler.run(until_idle=not args.watch, max_seconds=args.max_seconds)
 
 
 def cmd_run(args):
-    if args.fake:
-        rt = _rt(args)
-        rt.providers = {"fake": FakeProvider()}
-        rt.config.provider = "fake"
-        rt.config.providers["fake"] = ProviderConfig(model="fake")
-        rt.router = ModelRouter(rt.config, {"fake"})
-    else:
-        rt = _rt(args, with_providers=True)
-    summary = asyncio.run(Scheduler(rt).run(until_idle=not args.watch, max_seconds=args.max_seconds))
-    _print(summary)
+    _print(asyncio.run(run_workspace(args)))
 
 
 def cmd_approvals(args):
-    rt = _rt(args)
-    if args.action == "list":
-        _print(
-            [
-                dict(r) | {"action": json.loads(r["action"])}
-                for r in rt.db.all("SELECT * FROM approvals WHERE status='pending' ORDER BY created_at")
-            ]
-        )
-    else:
-        rt.decide_approval(args.id, args.action == "approve", actor=args.actor or os.environ.get("USER", "human"))
-        print(f"{args.id} {args.action}d")
+    with open_workspace(_home(args), read_only=args.action == "list") as ws:
+        approvals = ApprovalService(ws.db)
+        if args.action == "list":
+            _print(
+                [
+                    dict(r) | {"action": json.loads(r["action"])}
+                    for r in ws.db.all("SELECT * FROM approvals WHERE status='pending' ORDER BY created_at")
+                ]
+            )
+        else:
+            approvals.decide_approval(
+                args.id, args.action == "approve", actor=args.actor or os.environ.get("USER", "human")
+            )
+            print(f"{args.id} {args.action}d")
 
 
 def cmd_obs(args):
-    rt = _rt(args)
-    eid = _engagement(rt, args)
-    if args.action == "list":
-        for o in rt.knowledge.query(
-            eid,
-            kind=args.kind,
-            statuses=tuple(args.status.split(",")) if args.status else ("candidate", "observed", "validated"),
-        ):
-            print(f"{o['id']}  {o['status']:<10} {o['kind']:<8} {o['target_id'] or '-':<9} {o['statement'][:100]}")
-    elif args.action == "show":
-        o = rt.knowledge.get(args.id)
-        o["evidence"] = [
-            e | {"excerpt": rt.artifacts.excerpt(e["artifact_id"], e["selector"])}
-            for e in rt.knowledge.evidence_for(args.id)
-        ]
-        o["integrity_problems"] = rt.knowledge.verify(args.id)
-        _print(o)
-    elif args.action == "review":
-        o = rt.knowledge.get(args.id)
-        spec = TaskSpec(
-            type="review.finding",
-            objective=f"Evidence review of {args.id}",
-            target_id=o["target_id"],
-            priority=60,
-            params={"observation_id": args.id},
-            idempotency_key=f"review:{args.id}",
-        )
-        print(rt.tasks.create(eid, spec))
-    elif args.action in ("validate", "reject"):
-        rt.knowledge.set_status(
-            args.id,
-            "validated" if args.action == "validate" else "rejected",
-            actor=f"human:{os.environ.get('USER', 'human')}",
-            reason=args.reason or "",
-        )
+    with open_workspace(_home(args), read_only=args.action in ("list", "show")) as ws:
+        artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
+        knowledge = KnowledgeBase(ws.db, artifacts)
+        eid = _engagement(ws.db, args)
+        if args.action == "list":
+            for o in knowledge.query(
+                eid,
+                kind=args.kind,
+                statuses=tuple(args.status.split(",")) if args.status else ("candidate", "observed", "validated"),
+            ):
+                print(f"{o['id']}  {o['status']:<10} {o['kind']:<8} {o['target_id'] or '-':<9} {o['statement'][:100]}")
+        elif args.action == "show":
+            o = knowledge.get(args.id)
+            o["evidence"] = [
+                e | {"excerpt": artifacts.excerpt(e["artifact_id"], e["selector"])}
+                for e in knowledge.evidence_for(args.id)
+            ]
+            o["integrity_problems"] = knowledge.verify(args.id)
+            _print(o)
+        elif args.action == "review":
+            o = knowledge.get(args.id)
+            spec = TaskSpec(
+                type="review.finding",
+                objective=f"Evidence review of {args.id}",
+                target_id=o["target_id"],
+                priority=60,
+                params={"observation_id": args.id},
+                idempotency_key=f"review:{args.id}",
+            )
+            print(TaskRegistry(ws.db).create(eid, spec))
+        elif args.action in ("validate", "reject"):
+            knowledge.set_status(
+                args.id,
+                "validated" if args.action == "validate" else "rejected",
+                actor=f"human:{os.environ.get('USER', 'human')}",
+                reason=args.reason or "",
+            )
 
 
 def cmd_explain(args):
-    rt = _rt(args)
-    for e in rt.explain(args.id):
-        ts = time.strftime("%H:%M:%S", time.localtime(e.pop("ts")))
-        e.pop("seq")
-        kind = e.pop("kind")
-        print(f"{ts}  {kind:<22} {json.dumps(e, default=str)}")
+    with open_workspace(_home(args), read_only=True) as ws:
+        for e in explain(ws.db, args.id):
+            ts = time.strftime("%H:%M:%S", time.localtime(e.pop("ts")))
+            e.pop("seq")
+            kind = e.pop("kind")
+            print(f"{ts}  {kind:<22} {json.dumps(e, default=str)}")
 
 
 def cmd_lineage(args):
-    rt = _rt(args)
-    for n in rt.artifacts.lineage(args.id):
-        row = rt.db.one("SELECT type, metadata FROM nodes WHERE id=?", (n["id"],))
-        print(f"{'  ' * n['depth']}{n['id']}  {row['type'] if row else '?'}")
+    with open_workspace(_home(args), read_only=True) as ws:
+        artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
+        for n in artifacts.lineage(args.id):
+            row = ws.db.one("SELECT type, metadata FROM nodes WHERE id=?", (n["id"],))
+            print(f"{'  ' * n['depth']}{n['id']}  {row['type'] if row else '?'}")
 
 
 def cmd_metrics(args):
-    _print(metrics(_rt(args)))
+    with open_workspace(_home(args), read_only=True) as ws:
+        _print(metrics(ws.db))
 
 
 def cmd_export(args):
-    rt = _rt(args)
-    out = Path(args.out or _home(args) / "exports" / "obsidian")
-    print(f"wrote {export_obsidian(rt, _engagement(rt, args), out)} notes to {out}")
+    with open_workspace(_home(args), read_only=True) as ws:
+        artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
+        out = Path(args.out or ws.home / "exports" / "obsidian")
+        count = export_obsidian(
+            _engagement(ws.db, args),
+            out,
+            db=ws.db,
+            tasks=TaskRegistry(ws.db),
+            knowledge=KnowledgeBase(ws.db, artifacts),
+            artifacts=artifacts,
+        )
+        print(f"wrote {count} notes to {out}")
 
 
 def cmd_provider(args):
-    rt = _rt(args)
-    if args.action == "resume":
-        rt.governor.resume_provider(args.name)
-    _print([dict(r) for r in rt.db.all("SELECT * FROM provider_state")])
+    with open_workspace(_home(args), read_only=args.action == "status") as ws:
+        state = ProviderStateStore(ws.db)
+        if args.action == "resume":
+            state.resume_provider(args.name)
+        _print(state.status())
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -287,7 +298,10 @@ def main(argv: list[str] | None = None) -> None:
     pv.set_defaults(fn=cmd_provider)
 
     args = p.parse_args(argv)
-    args.fn(args)
+    try:
+        args.fn(args)
+    except (FileNotFoundError, SchemaError, SchedulerLocked) as exc:
+        p.exit(1, f"{exc}\n")
 
 
 if __name__ == "__main__":

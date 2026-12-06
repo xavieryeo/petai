@@ -11,6 +11,7 @@ from typing import Any
 
 from .db import Database, dumps, loads
 from .models import TERMINAL, TRANSITIONS, TaskSpec, TaskState, Usage
+from .policy import PolicyEngine, Scope
 
 JSON_FIELDS = (
     "ancestor_ids",
@@ -35,6 +36,7 @@ class TaskRegistry:
 
     def create(self, engagement_id: str, spec: TaskSpec, *, parent_id: str | None = None) -> str:
         with self.db:
+            parent, target_id = self._validate_submission(engagement_id, spec, parent_id)
             if spec.idempotency_key:
                 row = self.db.one(
                     "SELECT id FROM tasks WHERE engagement_id=? AND idempotency_key=?",
@@ -52,7 +54,6 @@ class TaskRegistry:
                 if not self.db.one("SELECT 1 FROM tasks WHERE id=? AND engagement_id=?", (dep, engagement_id)):
                     raise ValueError(f"unknown dependency {dep}")
             if parent_id:
-                parent = self.get(parent_id)
                 ancestors = parent["ancestor_ids"] + [parent_id]
                 root_id, depth = parent["root_id"], parent["depth"] + 1
                 target_id = spec.target_id or parent["target_id"]
@@ -110,6 +111,31 @@ class TaskRegistry:
                 engagement_id=engagement_id,
             )
         return task_id
+
+    def _validate_submission(self, engagement_id: str, spec: TaskSpec, parent_id: str | None):
+        # Validate the trusted submission boundary, including handler children.
+        parent = self.get(parent_id) if parent_id else None
+        if parent and parent["engagement_id"] != engagement_id:
+            message = "parent belongs to another engagement"
+            raise ValueError(message)
+        target_id = spec.target_id or (parent["target_id"] if parent else None)
+        scope_row = self.db.one("SELECT scope_json FROM engagements WHERE id=?", (engagement_id,))
+        if scope_row is None:
+            raise KeyError(engagement_id)
+        if target_id:
+            target = self.db.one(
+                "SELECT address FROM targets WHERE id=? AND engagement_id=?", (target_id, engagement_id)
+            )
+            if target is None or not PolicyEngine(Scope.model_validate_json(scope_row["scope_json"])).host_in_scope(
+                target["address"]
+            ):
+                message = "target is missing, outside scope, or belongs to another engagement"
+                raise ValueError(message)
+        for ref in spec.context_refs:
+            if not self.db.one("SELECT 1 FROM nodes WHERE id=? AND engagement_id=?", (ref, engagement_id)):
+                message = f"context reference {ref} is missing or belongs to another engagement"
+                raise ValueError(message)
+        return parent, target_id
 
     def get(self, task_id: str) -> dict[str, Any]:
         row = self.db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
