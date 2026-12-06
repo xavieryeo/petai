@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
+import tomli_w
 from pydantic import BaseModel, Field
 
 from .models import ReasoningEffort
@@ -53,30 +54,4 @@ class Config(BaseModel):
 
     def to_toml(self) -> str:
         """Serialize to TOML. Single source of truth: the class defaults."""
-        lines = [
-            "# PETAI configuration. These are engineering defaults, not provider limits.",
-            "",
-            f"provider = {_toml_val(self.provider)}",
-        ]
-        d = self.model_dump()
-        # Sections.
-        for section in ("concurrency", "scheduler"):
-            lines += ["", f"[{section}]"]
-            for k, v in d[section].items():
-                lines.append(f"{k} = {_toml_val(v)}")
-        for name, prov in d["providers"].items():
-            lines += ["", f"[providers.{name}]"]
-            for k, v in prov.items():
-                lines.append(f"{k} = {_toml_val(v)}")
-        lines.append("")
-        return "\n".join(lines)
-
-
-def _toml_val(v: Any) -> str:
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, str):
-        return f'"{v}"'
-    if isinstance(v, (int, float)):
-        return str(v)
-    return str(v)
+        return tomli_w.dumps(self.model_dump())
