@@ -22,7 +22,7 @@ def initialize_workspace(home: str | Path, config: Config | None = None) -> None
     home = Path(home)
     home.mkdir(parents=True, exist_ok=True)
     # The same lock excludes dispatch and recovery during schema migration.
-    with workspace_lock(home / "scheduler.lock"):
+    with workspace_lock(home):
         path = home / "petai.toml"
         if not path.exists():
             path.write_text((config or Config()).to_toml())

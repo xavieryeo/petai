@@ -36,6 +36,10 @@ Storage: `state.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutabl
 
 `petai init` creates a workspace or explicitly migrates an existing one. Stop the scheduler before upgrading: initialization and scheduling share an exclusive lock. All other commands open existing state and validate the schema. Inspection commands use SQLite read-only connections and do not initialize schema or artifact directories. Export writes generated notes, while reading workspace state through a read-only connection.
 
+Workspace initialization and scheduling use Linux abstract Unix sockets rather than a lock file. PETAI reserves both the canonical workspace path and the directory's device/inode identity. The kernel releases the reservations when all socket references close; deleting or recreating a legacy `scheduler.lock` file does not affect them. All scheduling and migration processes must share a Linux network namespace. Do not mix old file-locking versions and new socket-locking versions: stop all old schedulers and migrations before upgrading. The legacy file can be left in place or removed after stopping old versions.
+
+The lock is cooperative, not an authorization boundary. Other local processes can reserve predictable addresses, and independent network namespaces do not share these locks. Protect the workspace and its SQLite database from unauthorized writes or replacement. Atomic READY-task claims reject stale, cancelled or expired selections but do not enable multiple schedulers: recovery and resource admission still depend on exclusive workspace ownership.
+
 A run acquires the lock, recovers abandoned tasks, activates provider adapters, and starts admission. On exit it drains or cancels jobs, releases grants, closes owned process and adapter resources, then releases the lock. The caller closes the workspace connection. A `Scheduler` is single-use; each call to `build_scheduler` creates fresh admission counters. Provider pauses persist across runs. Operator shutdown still cancels running tasks; task deadlines still fail them.
 
 For Python callers:

@@ -45,7 +45,7 @@ class Scheduler:
         self,
         *,
         config: SchedulerConfig,
-        lock_path: Path,
+        workspace_path: Path,
         db: Database,
         tasks: TaskRegistry,
         governor: ResourceGovernor,
@@ -53,7 +53,7 @@ class Scheduler:
         jobs: JobDispatcher,
         recovery: RecoveryService,
     ):
-        self.cfg, self.lock_path, self.db, self.tasks = config, lock_path, db, tasks
+        self.cfg, self.workspace_path, self.db, self.tasks = config, workspace_path, db, tasks
         self.governor, self.router, self.jobs, self.recovery = governor, router, jobs, recovery
         self.worker_id = f"sched-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.running: dict[str, asyncio.Task] = {}
@@ -74,7 +74,7 @@ class Scheduler:
             raise RuntimeError(message)
         self._started = True
         self.wake = asyncio.Event()
-        with workspace_lock(self.lock_path):
+        with workspace_lock(self.workspace_path):
             self.recovery.recover()
             async with self.jobs.session():
                 try:
@@ -95,8 +95,11 @@ class Scheduler:
             self.promote()
             dispatched = 0
             while (plan := self.select()) is not None:
-                self.dispatch(plan)
-                dispatched += 1
+                if self.dispatch(plan):
+                    dispatched += 1
+                else:
+                    # Refresh readiness after a stale, cancelled or expired selection.
+                    self.promote()
             if until_idle and not self.running and not dispatched and not self._worth_waiting(max_provider_wait_s):
                 break
             if max_seconds is not None and time.monotonic() - started > max_seconds:
@@ -156,7 +159,7 @@ class Scheduler:
             elif state != TaskState.RUNNING:
                 self.tasks.transition(t["id"], TaskState.CANCELLED, reason="cancel requested")
             return True
-        if t["deadline_at"] and now > t["deadline_at"]:
+        if t["deadline_at"] is not None and now > t["deadline_at"]:
             if t["id"] in self.running:
                 self._cancel_running(t["id"])
             if state != TaskState.RUNNING:
@@ -303,7 +306,7 @@ class Scheduler:
                 return Plan(t, job, route, eff)
         return None
 
-    def dispatch(self, plan: Plan) -> None:
+    def dispatch(self, plan: Plan) -> bool:
         t, gov = plan.task, self.governor
         if isinstance(plan.job, ReasonJob):
             if plan.route is None:
@@ -318,15 +321,15 @@ class Scheduler:
         try:
             # No await: task creation either commits dispatch or rolls it back.
             with self.db:
-                self.tasks.transition(
+                if self.tasks.claim_ready(
                     t["id"],
-                    TaskState.RUNNING,
+                    expected_updated_at=t["updated_at"],
                     reason=f"dispatch {plan.job.kind}",
                     lease_owner=self.worker_id,
                     lease_expires_at=time.time() + self.cfg.lease_s,
-                )
-                coro = self.jobs.run(t["id"], plan.job, plan.route)
-                task = asyncio.create_task(coro)
+                ):
+                    coro = self.jobs.run(t["id"], plan.job, plan.route)
+                    task = asyncio.create_task(coro)
         except BaseException:
             if task is not None:
                 task.cancel()
@@ -335,8 +338,12 @@ class Scheduler:
             gov.release(grant)
             raise
 
+        if task is None:
+            gov.release(grant)
+            return False
         task.add_done_callback(partial(self._finished, tid=t["id"], grant=grant))
         self.running[t["id"]] = task
+        return True
 
     def _finished(self, worker: asyncio.Task, *, tid: str, grant: Grant) -> None:
         try:
