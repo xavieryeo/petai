@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import time
 import uuid
 from contextlib import suppress
@@ -18,7 +19,7 @@ from .jobs import JobDispatcher
 from .models import TERMINAL, ExecJob, ReasonJob, StepJob, TaskState, parse_job
 from .recovery import RecoveryService
 from .router import ModelRouter, Route
-from .run_lock import SchedulerLocked, workspace_lock
+from .run_lock import SchedulerLocked, WorkspaceLease, WorkspaceMoved, workspace_lock
 from .tasks import TaskRegistry
 
 FAILED_DEP_STATES = {
@@ -45,7 +46,7 @@ class Scheduler:
         self,
         *,
         config: SchedulerConfig,
-        lock_path: Path,
+        workspace_path: Path,
         db: Database,
         tasks: TaskRegistry,
         governor: ResourceGovernor,
@@ -53,7 +54,7 @@ class Scheduler:
         jobs: JobDispatcher,
         recovery: RecoveryService,
     ):
-        self.cfg, self.lock_path, self.db, self.tasks = config, lock_path, db, tasks
+        self.cfg, self.workspace_path, self.db, self.tasks = config, workspace_path, db, tasks
         self.governor, self.router, self.jobs, self.recovery = governor, router, jobs, recovery
         self.worker_id = f"sched-{os.getpid()}-{uuid.uuid4().hex[:6]}"
         self.running: dict[str, asyncio.Task] = {}
@@ -61,6 +62,7 @@ class Scheduler:
         self.wrr_current: dict[str, float] = {}
         self._started = False
         self._worker_errors: list[BaseException] = []
+        self._lease: WorkspaceLease | None = None
 
     async def run(
         self,
@@ -68,13 +70,27 @@ class Scheduler:
         until_idle: bool = True,
         max_seconds: float | None = None,
         max_provider_wait_s: float = 600,
+        force_recover: bool = False,
     ) -> dict[str, Any]:
+        """Run under the workspace lock.
+
+        ``force_recover`` reclaims RUNNING tasks whose leases another scheduler
+        has not let expire. Use it only after confirming that scheduler stopped.
+        """
         if self._started:
             message = "Scheduler instances are single-use; build a new scheduler for each run"
             raise RuntimeError(message)
         self._started = True
         self.wake = asyncio.Event()
-        with workspace_lock(self.lock_path):
+        with workspace_lock(self.workspace_path) as lease:
+            self._lease = lease
+            if force_recover:
+                with self.db:
+                    self.db.event("scheduler.force_recover", {"worker": self.worker_id})
+            else:
+                # Second line of defence if the lock is ever bypassed: never
+                # reclaim work another scheduler may still be running.
+                self.recovery.ensure_no_live_leases(owner=self.worker_id)
             self.recovery.recover()
             async with self.jobs.session():
                 try:
@@ -85,7 +101,16 @@ class Scheduler:
                         if not task.cancelling():
                             task.cancel()
                     await asyncio.gather(*running, return_exceptions=True)
+                    self._expire_own_leases()
         return self.summary()
+
+    def _expire_own_leases(self) -> None:
+        """After a clean exit, leftover RUNNING tasks are recoverable at once."""
+        with suppress(sqlite3.Error), self.db:
+            self.db.execute(
+                "UPDATE tasks SET lease_expires_at=? WHERE state=? AND lease_owner=?",
+                (time.time(), TaskState.RUNNING.value, self.worker_id),
+            )
 
     async def _loop(self, until_idle: bool, max_seconds: float | None, max_provider_wait_s: float) -> None:
         started = time.monotonic()
@@ -95,8 +120,11 @@ class Scheduler:
             self.promote()
             dispatched = 0
             while (plan := self.select()) is not None:
-                self.dispatch(plan)
-                dispatched += 1
+                if self.dispatch(plan):
+                    dispatched += 1
+                else:
+                    # Refresh readiness after a stale, cancelled or expired selection.
+                    self.promote()
             if until_idle and not self.running and not dispatched and not self._worth_waiting(max_provider_wait_s):
                 break
             if max_seconds is not None and time.monotonic() - started > max_seconds:
@@ -123,6 +151,9 @@ class Scheduler:
         return bool(row and row["t"] and row["t"] - now <= horizon)
 
     def heartbeat(self) -> None:
+        # Fail closed: cancel running work rather than continue on another directory.
+        if self._lease is not None:
+            self._lease.check()
         expires = time.time() + self.cfg.lease_s
         for tid in self.running:
             self.tasks.update(tid, lease_expires_at=expires)
@@ -156,7 +187,7 @@ class Scheduler:
             elif state != TaskState.RUNNING:
                 self.tasks.transition(t["id"], TaskState.CANCELLED, reason="cancel requested")
             return True
-        if t["deadline_at"] and now > t["deadline_at"]:
+        if t["deadline_at"] is not None and now > t["deadline_at"]:
             if t["id"] in self.running:
                 self._cancel_running(t["id"])
             if state != TaskState.RUNNING:
@@ -303,7 +334,7 @@ class Scheduler:
                 return Plan(t, job, route, eff)
         return None
 
-    def dispatch(self, plan: Plan) -> None:
+    def dispatch(self, plan: Plan) -> bool:
         t, gov = plan.task, self.governor
         if isinstance(plan.job, ReasonJob):
             if plan.route is None:
@@ -318,15 +349,15 @@ class Scheduler:
         try:
             # No await: task creation either commits dispatch or rolls it back.
             with self.db:
-                self.tasks.transition(
+                if self.tasks.claim_ready(
                     t["id"],
-                    TaskState.RUNNING,
+                    expected_updated_at=t["updated_at"],
                     reason=f"dispatch {plan.job.kind}",
                     lease_owner=self.worker_id,
                     lease_expires_at=time.time() + self.cfg.lease_s,
-                )
-                coro = self.jobs.run(t["id"], plan.job, plan.route)
-                task = asyncio.create_task(coro)
+                ):
+                    coro = self.jobs.run(t["id"], plan.job, plan.route)
+                    task = asyncio.create_task(coro)
         except BaseException:
             if task is not None:
                 task.cancel()
@@ -335,8 +366,12 @@ class Scheduler:
             gov.release(grant)
             raise
 
+        if task is None:
+            gov.release(grant)
+            return False
         task.add_done_callback(partial(self._finished, tid=t["id"], grant=grant))
         self.running[t["id"]] = task
+        return True
 
     def _finished(self, worker: asyncio.Task, *, tid: str, grant: Grant) -> None:
         try:
@@ -362,4 +397,4 @@ def _service_key(task: dict[str, Any]) -> str | None:
     return f"{task['target_id']}:{task['params'].get('protocol', 'tcp')}/{port}"
 
 
-__all__ = ["Scheduler", "SchedulerLocked"]
+__all__ = ["Scheduler", "SchedulerLocked", "WorkspaceMoved"]
