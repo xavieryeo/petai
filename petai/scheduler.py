@@ -18,7 +18,7 @@ from .jobs import JobDispatcher
 from .models import TERMINAL, ExecJob, ReasonJob, StepJob, TaskState, parse_job
 from .recovery import RecoveryService
 from .router import ModelRouter, Route
-from .run_lock import SchedulerLocked, workspace_lock
+from .run_lock import SchedulerLocked, WorkspaceLease, WorkspaceMoved, workspace_lock
 from .tasks import TaskRegistry
 
 FAILED_DEP_STATES = {
@@ -61,6 +61,7 @@ class Scheduler:
         self.wrr_current: dict[str, float] = {}
         self._started = False
         self._worker_errors: list[BaseException] = []
+        self._lease: WorkspaceLease | None = None
 
     async def run(
         self,
@@ -74,7 +75,8 @@ class Scheduler:
             raise RuntimeError(message)
         self._started = True
         self.wake = asyncio.Event()
-        with workspace_lock(self.workspace_path):
+        with workspace_lock(self.workspace_path) as lease:
+            self._lease = lease
             self.recovery.recover()
             async with self.jobs.session():
                 try:
@@ -126,6 +128,9 @@ class Scheduler:
         return bool(row and row["t"] and row["t"] - now <= horizon)
 
     def heartbeat(self) -> None:
+        # Fail closed: cancel running work rather than continue on another directory.
+        if self._lease is not None:
+            self._lease.check()
         expires = time.time() + self.cfg.lease_s
         for tid in self.running:
             self.tasks.update(tid, lease_expires_at=expires)
@@ -369,4 +374,4 @@ def _service_key(task: dict[str, Any]) -> str | None:
     return f"{task['target_id']}:{task['params'].get('protocol', 'tcp')}/{port}"
 
 
-__all__ = ["Scheduler", "SchedulerLocked"]
+__all__ = ["Scheduler", "SchedulerLocked", "WorkspaceMoved"]

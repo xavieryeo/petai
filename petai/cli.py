@@ -20,7 +20,7 @@ from .models import Budget, TaskSpec
 from .observe import explain, export_obsidian, metrics
 from .policy import Scope
 from .provider_state import ProviderStateStore
-from .run_lock import SchedulerLocked
+from .run_lock import SchedulerLocked, WorkspaceMoved
 from .tasks import TaskRegistry
 from .workspace import initialize_workspace, open_workspace
 
@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     try:
         args.fn(args)
-    except (FileNotFoundError, SchemaError, SchedulerLocked) as exc:
+    except (FileNotFoundError, SchemaError, SchedulerLocked, WorkspaceMoved) as exc:
         p.exit(1, f"{exc}\n")
 
 
