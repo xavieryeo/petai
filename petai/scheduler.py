@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 import time
 import uuid
 from contextlib import suppress
@@ -69,7 +70,13 @@ class Scheduler:
         until_idle: bool = True,
         max_seconds: float | None = None,
         max_provider_wait_s: float = 600,
+        force_recover: bool = False,
     ) -> dict[str, Any]:
+        """Run under the workspace lock.
+
+        ``force_recover`` reclaims RUNNING tasks whose leases another scheduler
+        has not let expire. Use it only after confirming that scheduler stopped.
+        """
         if self._started:
             message = "Scheduler instances are single-use; build a new scheduler for each run"
             raise RuntimeError(message)
@@ -77,6 +84,13 @@ class Scheduler:
         self.wake = asyncio.Event()
         with workspace_lock(self.workspace_path) as lease:
             self._lease = lease
+            if force_recover:
+                with self.db:
+                    self.db.event("scheduler.force_recover", {"worker": self.worker_id})
+            else:
+                # Second line of defence if the lock is ever bypassed: never
+                # reclaim work another scheduler may still be running.
+                self.recovery.ensure_no_live_leases(owner=self.worker_id)
             self.recovery.recover()
             async with self.jobs.session():
                 try:
@@ -87,7 +101,16 @@ class Scheduler:
                         if not task.cancelling():
                             task.cancel()
                     await asyncio.gather(*running, return_exceptions=True)
+                    self._expire_own_leases()
         return self.summary()
+
+    def _expire_own_leases(self) -> None:
+        """After a clean exit, leftover RUNNING tasks are recoverable at once."""
+        with suppress(sqlite3.Error), self.db:
+            self.db.execute(
+                "UPDATE tasks SET lease_expires_at=? WHERE state=? AND lease_owner=?",
+                (time.time(), TaskState.RUNNING.value, self.worker_id),
+            )
 
     async def _loop(self, until_idle: bool, max_seconds: float | None, max_provider_wait_s: float) -> None:
         started = time.monotonic()

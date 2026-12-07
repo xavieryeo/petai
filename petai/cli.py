@@ -113,7 +113,9 @@ def cmd_task(args):
 async def run_workspace(args):
     with open_workspace(_home(args)) as workspace:
         scheduler = build_scheduler(workspace, fake=args.fake)
-        return await scheduler.run(until_idle=not args.watch, max_seconds=args.max_seconds)
+        return await scheduler.run(
+            until_idle=not args.watch, max_seconds=args.max_seconds, force_recover=args.force_recover
+        )
 
 
 def cmd_run(args):
@@ -262,6 +264,11 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--watch", action="store_true", help="keep running when idle")
     r.add_argument("--max-seconds", type=float)
     r.add_argument("--fake", action="store_true", help="use the scripted fake provider (dry run)")
+    r.add_argument(
+        "--force-recover",
+        action="store_true",
+        help="reclaim running tasks whose leases have not expired; only after confirming the old scheduler stopped",
+    )
     r.set_defaults(fn=cmd_run)
 
     a = sub.add_parser("approvals")

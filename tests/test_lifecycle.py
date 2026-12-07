@@ -1,12 +1,16 @@
 import asyncio
+import contextlib
+import time
 from dataclasses import replace
 
 import pytest
 from conftest import make_case, scope
 
 from petai.bootstrap import build_scheduler
+from petai.cli import main
 from petai.models import ExecJob, ReasonJob, TaskSpec, TaskState
 from petai.providers.fake import FakeProvider
+from petai.recovery import LeaseHeld
 from petai.run_lock import SchedulerLocked, workspace_lock
 from petai.tasks import TaskRegistry
 from petai.workspace import initialize_workspace, open_workspace
@@ -286,3 +290,63 @@ def test_adapter_cleanup_failure_still_closes_remaining_adapters_and_unlocks(tmp
     assert closed == ["broken", "first"]
     with workspace_lock(scheduler.workspace_path):
         pass
+
+
+def _leased_running_task(case, *, owner, expires_at):
+    eid = case.create_engagement("e", scope())
+    tid = case.tasks.create(eid, TaskSpec(type="test.noop", objective="x"))
+    case.tasks.transition(tid, TaskState.READY)
+    case.tasks.transition(tid, TaskState.RUNNING, lease_owner=owner, lease_expires_at=expires_at)
+    return tid
+
+
+def test_live_lease_from_another_scheduler_blocks_recovery(tmp_path):
+    case, _ = make_case(tmp_path)
+    tid = _leased_running_task(case, owner="sched-elsewhere", expires_at=time.time() + 60)
+    with pytest.raises(LeaseHeld, match="sched-elsewhere"):
+        asyncio.run(case.scheduler().run())
+    task = case.tasks.get(tid)
+    assert task["state"] == "running"
+    assert task["lease_owner"] == "sched-elsewhere"
+    assert task["usage"]["retries"] == 0
+    with workspace_lock(case.home):
+        pass
+
+
+def test_live_lease_is_reported_as_a_locked_workspace_by_the_cli(tmp_path, capsys):
+    case, _ = make_case(tmp_path)
+    _leased_running_task(case, owner="sched-elsewhere", expires_at=time.time() + 60)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--home", str(case.home), "run", "--fake"])
+    assert exit_info.value.code == 1
+    assert "--force-recover" in capsys.readouterr().err
+
+
+def test_force_recover_reclaims_a_live_lease_and_is_journalled(tmp_path):
+    case, _ = make_case(tmp_path)
+    tid = _leased_running_task(case, owner="sched-elsewhere", expires_at=time.time() + 60)
+    asyncio.run(case.scheduler().run(force_recover=True))
+    assert case.tasks.get(tid)["state"] == "completed"
+    assert case.tasks.get(tid)["usage"]["retries"] == 1
+    assert case.db.one("SELECT COUNT(*) n FROM events WHERE kind='scheduler.force_recover'")["n"] == 1
+
+
+def test_clean_exit_never_leaves_a_live_lease(tmp_path):
+    case, _ = make_case(tmp_path, responder=lambda _: "ok", delay=30)
+    eid = case.create_engagement("e", scope())
+    tid = case.tasks.create(eid, TaskSpec(type="test.think", objective="slow"))
+    scheduler = case.scheduler()
+
+    async def lose_cancellation(_task_id, coro):
+        # Simulate a worker that could not record its cancellation.
+        with contextlib.suppress(asyncio.CancelledError):
+            await coro
+
+    scheduler.jobs._guard = lose_cancellation
+    asyncio.run(scheduler.run(until_idle=False, max_seconds=0.3))
+    task = case.tasks.get(tid)
+    assert task["state"] == "running"
+    assert task["lease_owner"] == scheduler.worker_id
+    assert task["lease_expires_at"] <= time.time()
+    asyncio.run(case.scheduler().run(max_seconds=0.3, until_idle=False))
+    assert case.tasks.get(tid)["usage"]["retries"] == 1
