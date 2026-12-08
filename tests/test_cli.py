@@ -2,18 +2,18 @@ import argparse
 import json
 import tomllib
 from contextlib import contextmanager
-from pathlib import Path
 
 import pytest
 import tomli_w
 
 from petai import cli
-from petai.engagements import EngagementService
+from petai.engagements import EngagementService, engagement_template
 from petai.policy import Scope
 from petai.workspace import initialize_workspace, open_workspace
 
 # Every subcommand action, and whether it may write to the database.
 ACCESS = {
+    ("engagement", "init"): "none",  # writes a template file; no workspace
     ("engagement", "create"): "write",
     ("engagement", "list"): "read",
     ("engagement", "show"): "read",
@@ -91,7 +91,7 @@ def test_every_cli_action_is_classified():
     assert set(_parser_actions()) == set(ACCESS)
 
 
-@pytest.mark.parametrize(("command", "access"), sorted(ACCESS.items()))
+@pytest.mark.parametrize(("command", "access"), sorted((c, a) for c, a in ACCESS.items() if a != "none"))
 def test_action_opens_the_database_only_as_writable_as_it_needs(opened, command, access):
     argv = ARGV.get(command, list(command))
     assert opened(argv) is (access == "read")
@@ -158,13 +158,64 @@ def test_updating_from_an_unchanged_file_journals_nothing(workspace, tmp_path, c
     assert kinds == ["engagement.created"]
 
 
-def test_example_engagement_file_is_valid(workspace, capsys):
-    example = Path(__file__).parents[1] / "examples" / "engagement.toml"
-    cli.main(["--home", str(workspace), "engagement", "create", "--file", str(example)])
+def test_engagement_init_writes_the_template_without_a_workspace(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "open_workspace", lambda *_a, **_k: pytest.fail("init opened a workspace"))
+    cli.main(["--home", str(tmp_path / "no-workspace"), "engagement", "init", "--file", "acme.toml"])
+    assert (tmp_path / "acme.toml").read_text() == engagement_template()
+    assert "petai engagement create --file acme.toml" in capsys.readouterr().out
+    assert not (tmp_path / "no-workspace").exists()
+
+
+def test_engagement_init_never_overwrites(tmp_path, capsys):
+    path = tmp_path / "acme.toml"
+    path.write_text("real engagement")
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["engagement", "init", "--file", str(path)])
+    assert exit_info.value.code == 1
+    assert "already exists" in capsys.readouterr().err
+    assert path.read_text() == "real engagement"
+
+
+def test_engagement_init_without_a_file_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["engagement", "init"])
+    assert exit_info.value.code == 2
+    assert "engagement init requires --file FILE" in capsys.readouterr().err
+
+
+def _without_comments_reordered(template: str) -> str:
+    """The template's engagement written differently: no comments, other key order, extra spacing."""
+    data = tomllib.loads(template)
+    scope = dict(reversed(list(data["scope"].items())))
+    return "\n\n" + tomli_w.dumps({"scope": scope, "name": data["name"]})
+
+
+@pytest.mark.parametrize("action", ["create", "update"])
+@pytest.mark.parametrize("variant", ["as written", "rewritten"])
+def test_unedited_template_is_refused(workspace, tmp_path, capsys, action, variant):
+    good = engagement_file(tmp_path / "real.toml", include=["10.0.0.0/24"])
+    cli.main(["--home", str(workspace), "engagement", "create", "--file", good])
+    capsys.readouterr()
+    template = engagement_template()
+    path = tmp_path / "template.toml"
+    path.write_text(template if variant == "as written" else _without_comments_reordered(template))
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--home", str(workspace), "engagement", action, "--file", str(path)])
+    assert exit_info.value.code == 1
+    assert "unedited template" in capsys.readouterr().err
+    assert len(_engagements(workspace)) == 1
+    cli.main(["--home", str(workspace), "engagement", "show"])
+    assert json.loads(capsys.readouterr().out)["scope"]["include"] == ["10.0.0.0/24"]
+
+
+def test_any_real_change_to_the_template_is_accepted(workspace, tmp_path, capsys):
+    path = tmp_path / "acme.toml"
+    path.write_text(engagement_template().replace('"192.0.2.1"', '"192.0.2.9"'))
+    cli.main(["--home", str(workspace), "engagement", "create", "--file", str(path)])
     cli.main(["--home", str(workspace), "engagement", "show"])
     shown = json.loads(capsys.readouterr().out.split("\n", 1)[1])
-    assert shown["name"] == "lab"
-    assert "nikto" in shown["scope"]["approval_required"]
+    assert shown["scope"]["exclude"] == ["192.0.2.9"]
 
 
 def test_updating_an_unknown_engagement_writes_nothing(workspace):

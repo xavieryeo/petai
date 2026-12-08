@@ -14,7 +14,13 @@ from .approvals import ApprovalService
 from .artifacts import ArtifactStore
 from .bootstrap import build_scheduler
 from .db import Database, SchemaError
-from .engagements import EngagementFile, EngagementFileError, EngagementService, load_engagement_file
+from .engagements import (
+    EngagementFile,
+    EngagementFileError,
+    EngagementService,
+    load_engagement_file,
+    write_engagement_template,
+)
 from .knowledge import KnowledgeBase
 from .models import Budget, TaskSpec
 from .observe import explain, export_obsidian, metrics
@@ -65,6 +71,8 @@ class UsageError(Exception):
 # action that writes fails loudly instead of quietly gaining write access.
 def cmd_engagement(args):
     match args.action:
+        case "init":
+            _init_engagement_file(args)
         case "create":
             _create_engagement(args)
         case "show":
@@ -75,6 +83,15 @@ def cmd_engagement(args):
             _list_engagements(args)
         case _:
             raise NotImplementedError(args.action)
+
+
+def _init_engagement_file(args):
+    """Write a commented template to edit; needs no workspace and opens no database."""
+    if not args.file:
+        message = "engagement init requires --file FILE (where to write the template)"
+        raise UsageError(message)
+    write_engagement_template(args.file)
+    print(f"wrote {args.file}; edit it, then run `petai engagement create --file {args.file}`")
 
 
 def _create_engagement(args):
@@ -271,8 +288,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init").set_defaults(fn=cmd_init)
 
     e = sub.add_parser("engagement")
-    e.add_argument("action", choices=["create", "list", "show", "update"])
-    e.add_argument("--file", help="TOML engagement file: name and [scope] (create, update)")
+    e.add_argument("action", choices=["init", "create", "list", "show", "update"])
+    e.add_argument("--file", help="TOML engagement file: name and [scope] (init writes a template to edit)")
     e.set_defaults(fn=cmd_engagement)
 
     t = sub.add_parser("target")

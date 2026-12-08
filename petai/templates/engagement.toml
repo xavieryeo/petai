@@ -1,0 +1,23 @@
+# An engagement: its name and its rules of engagement.
+#
+# 1. Replace the name and every value below with your engagement's own.
+#    PETAI refuses to create an engagement from this file unchanged.
+# 2. petai engagement create --file THIS_FILE
+# 3. After later edits: petai engagement update --file THIS_FILE
+#
+# PETAI stores the engagement in the workspace database and journals every change.
+# The placeholder addresses are reserved for documentation and reach no real host.
+
+name = "my-engagement"
+
+[scope]
+# Hosts in scope: IP addresses, CIDR ranges or hostname globs.
+include = ["192.0.2.0/24", "*.example.com"]
+# Hosts never to touch, even inside an included range.
+exclude = ["192.0.2.1"]
+# Programs the executor may run, by name.
+allowed_tools = ["nmap", "curl", "whatweb", "nikto"]
+# Programs that need a human to approve each run (`petai approvals`).
+approval_required = ["nikto"]
+# Arguments that are always refused, matched as substrings.
+denied_args = ["--script=brute", "-sU"]
