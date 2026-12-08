@@ -21,10 +21,17 @@ class EngagementService:
             self.db.event("engagement.created", {"name": name, "scope": scope.model_dump()}, engagement_id=eid)
         return eid
 
-    def update_scope(self, engagement_id: str, scope: Scope) -> None:
+    def update_scope(self, engagement_id: str, scope: Scope) -> Scope:
+        """Replace the scope and journal old and new; return the scope that was replaced."""
         with self.db:
+            old = self.scope(engagement_id)  # KeyError for an unknown engagement, before any write
             self.db.execute("UPDATE engagements SET scope_json=? WHERE id=?", (scope.model_dump_json(), engagement_id))
-            self.db.event("engagement.scope_updated", scope.model_dump(), engagement_id=engagement_id)
+            self.db.event(
+                "engagement.scope_updated",
+                {"old": old.model_dump(), "new": scope.model_dump()},
+                engagement_id=engagement_id,
+            )
+        return old
 
     def scope(self, engagement_id: str) -> Scope:
         row = self.db.one("SELECT scope_json FROM engagements WHERE id=?", (engagement_id,))

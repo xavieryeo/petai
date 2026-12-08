@@ -5,6 +5,8 @@ from contextlib import contextmanager
 import pytest
 
 from petai import cli
+from petai.engagements import EngagementService
+from petai.policy import Scope
 from petai.workspace import initialize_workspace, open_workspace
 
 # Every subcommand action, and whether it may write to the database.
@@ -118,6 +120,20 @@ def test_engagement_scope_shows_and_updates_through_the_cli(tmp_path, capsys):
 
     cli.main(["--home", str(home), "-e", eid, "engagement", "scope"])
     assert json.loads(capsys.readouterr().out)["include"] == ["10.0.1.0/24"]
+
+    with open_workspace(home, read_only=True) as ws:
+        events = ws.db.all("SELECT data FROM events WHERE kind='engagement.scope_updated' AND engagement_id=?", (eid,))
+    assert len(events) == 1
+    journalled = json.loads(events[0]["data"])
+    assert journalled["old"]["include"] == ["10.0.0.0/24"]
+    assert journalled["new"]["include"] == ["10.0.1.0/24"]
+
+
+def test_updating_an_unknown_engagement_writes_nothing(workspace):
+    with open_workspace(workspace) as ws:
+        with pytest.raises(KeyError):
+            EngagementService(ws.db).update_scope("ENG-9999", Scope())
+        assert ws.db.all("SELECT * FROM events WHERE kind='engagement.scope_updated'") == []
 
 
 @pytest.fixture
