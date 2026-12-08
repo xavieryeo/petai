@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from .approvals import ApprovalService
 from .artifacts import ArtifactStore
 from .bootstrap import build_scheduler
@@ -48,25 +50,52 @@ def cmd_init(args):
     print(f"initialised workspace {home}")
 
 
+class UsageError(Exception):
+    """Arguments argparse cannot validate on its own; reported with the usage line."""
+
+
+class ScopeFileError(Exception):
+    """A --scope file that cannot be read or is not a valid scope."""
+
+
+def _load_scope(path: str) -> Scope:
+    try:
+        return Scope.model_validate(json.loads(Path(path).read_text()))
+    except OSError as exc:
+        message = f"cannot read scope file {path}: {exc.strerror or exc}"
+        raise ScopeFileError(message) from exc
+    except json.JSONDecodeError as exc:
+        message = f"scope file {path} is not valid JSON: {exc}"
+        raise ScopeFileError(message) from exc
+    except ValidationError as exc:
+        message = f"scope file {path} is not a valid scope:\n{exc}"
+        raise ScopeFileError(message) from exc
+
+
+# Each command names the actions that write; everything else opens the database
+# read-only, so a new action that writes fails loudly instead of gaining access.
 def cmd_engagement(args):
-    with open_workspace(
-        _home(args), read_only=args.action == "list" or (args.action == "scope" and not args.scope)
-    ) as ws:
+    if args.action == "create" and not args.scope:
+        message = "engagement create requires --scope FILE"
+        raise UsageError(message)
+    # Validate the scope file before opening the database for writing.
+    scope = _load_scope(args.scope) if args.scope and args.action != "list" else None
+    writes = args.action == "create" or (args.action == "scope" and bool(args.scope))
+    with open_workspace(_home(args), read_only=not writes) as ws:
         engagements = EngagementService(ws.db)
         if args.action == "create":
-            scope = Scope.model_validate(json.loads(Path(args.scope).read_text()))
             print(engagements.create_engagement(args.name, scope))
         elif args.action == "scope":
             eid = _engagement(ws.db, args)
-            if args.scope:
-                engagements.update_scope(eid, Scope.model_validate(json.loads(Path(args.scope).read_text())))
+            if scope is not None:
+                engagements.update_scope(eid, scope)
             _print(engagements.scope(eid).model_dump())
         else:
             _print([dict(r) for r in ws.db.all("SELECT id, name, created_at FROM engagements")])
 
 
 def cmd_target(args):
-    with open_workspace(_home(args), read_only=args.action == "list") as ws:
+    with open_workspace(_home(args), read_only=args.action != "add") as ws:
         engagements = EngagementService(ws.db)
         eid = _engagement(ws.db, args)
         if args.action == "add":
@@ -80,7 +109,7 @@ def cmd_target(args):
 
 
 def cmd_task(args):
-    with open_workspace(_home(args), read_only=args.action in ("list", "show")) as ws:
+    with open_workspace(_home(args), read_only=args.action not in {"add", "cancel"}) as ws:
         tasks = TaskRegistry(ws.db)
         eid = _engagement(ws.db, args)
         if args.action == "add":
@@ -123,7 +152,7 @@ def cmd_run(args):
 
 
 def cmd_approvals(args):
-    with open_workspace(_home(args), read_only=args.action == "list") as ws:
+    with open_workspace(_home(args), read_only=args.action not in {"approve", "deny"}) as ws:
         approvals = ApprovalService(ws.db)
         if args.action == "list":
             _print(
@@ -140,7 +169,7 @@ def cmd_approvals(args):
 
 
 def cmd_obs(args):
-    with open_workspace(_home(args), read_only=args.action in ("list", "show")) as ws:
+    with open_workspace(_home(args), read_only=args.action not in {"review", "validate", "reject"}) as ws:
         artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
         knowledge = KnowledgeBase(ws.db, artifacts)
         eid = _engagement(ws.db, args)
@@ -217,14 +246,14 @@ def cmd_export(args):
 
 
 def cmd_provider(args):
-    with open_workspace(_home(args), read_only=args.action == "status") as ws:
+    with open_workspace(_home(args), read_only=args.action != "resume") as ws:
         state = ProviderStateStore(ws.db)
         if args.action == "resume":
             state.resume_provider(args.name)
         _print(state.status())
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="petai")
     p.add_argument("--home", help="workspace directory (default $PETAI_HOME or ./engagement)")
     p.add_argument("-e", "--engagement")
@@ -303,11 +332,17 @@ def main(argv: list[str] | None = None) -> None:
     pv.add_argument("action", choices=["status", "resume"])
     pv.add_argument("name", nargs="?")
     pv.set_defaults(fn=cmd_provider)
+    return p
 
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_parser()
     args = p.parse_args(argv)
     try:
         args.fn(args)
-    except (FileNotFoundError, SchemaError, SchedulerLocked, WorkspaceMoved) as exc:
+    except UsageError as exc:
+        p.error(str(exc))
+    except (FileNotFoundError, SchemaError, SchedulerLocked, WorkspaceMoved, ScopeFileError) as exc:
         p.exit(1, f"{exc}\n")
 
 
