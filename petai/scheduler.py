@@ -1,7 +1,6 @@
 """One-run scheduler: readiness, fair selection, admission, and dispatch lifecycle."""
 
 import asyncio
-import json
 import os
 import sqlite3
 import time
@@ -12,11 +11,15 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
+
 from .config import SchedulerConfig
 from .db import Database
 from .governor import Grant, ResourceGovernor
 from .jobs import JobDispatcher
 from .models import TERMINAL, ExecJob, ReasonJob, StepJob, TaskState, parse_job
+from .orm import Approval, ProviderState, Target, Task
 from .recovery import RecoveryService
 from .router import ModelRouter, Route
 from .run_lock import SchedulerLocked, WorkspaceLease, WorkspaceMoved, workspace_lock
@@ -106,11 +109,8 @@ class Scheduler:
 
     def _expire_own_leases(self) -> None:
         """After a clean exit, leftover RUNNING tasks are recoverable at once."""
-        with suppress(sqlite3.Error), self.db:
-            self.db.execute(
-                "UPDATE tasks SET lease_expires_at=? WHERE state=? AND lease_owner=?",
-                (time.time(), TaskState.RUNNING.value, self.worker_id),
-            )
+        with suppress(sqlite3.Error, SQLAlchemyError):
+            self.tasks.expire_leases(self.worker_id, at=time.time())
 
     async def _loop(self, until_idle: bool, max_seconds: float | None, max_provider_wait_s: float) -> None:
         started = time.monotonic()
@@ -135,20 +135,23 @@ class Scheduler:
             self.heartbeat()
 
     def summary(self) -> dict[str, Any]:
-        rows = self.db.all("SELECT state, COUNT(*) n FROM tasks GROUP BY state")
-        pending_approvals = self.db.one("SELECT COUNT(*) n FROM approvals WHERE status='pending'")["n"]
-        return {"states": {r["state"]: r["n"] for r in rows}, "pending_approvals": pending_approvals}
+        with self.db.read() as s:
+            states = dict(s.execute(select(Task.state, func.count()).group_by(Task.state)).all())
+            pending = s.scalar(select(func.count()).select_from(Approval).where(Approval.status == "pending"))
+        return {"states": states, "pending_approvals": pending}
 
     def _worth_waiting(self, horizon: float) -> bool:
         """Keep running if READY work is only held back by a provider pause that ends soon."""
         if not self.tasks.list(states=[TaskState.READY]):
             return False
         now = time.time()
-        row = self.db.one(
-            "SELECT paused_until t FROM provider_state WHERE provider=? AND paused_until > ?",
-            (self.router.provider, now),
-        )
-        return bool(row and row["t"] and row["t"] - now <= horizon)
+        with self.db.read() as s:
+            until = s.scalar(
+                select(ProviderState.paused_until).where(
+                    ProviderState.provider == self.router.provider, ProviderState.paused_until > now
+                )
+            )
+        return bool(until and until - now <= horizon)
 
     def heartbeat(self) -> None:
         # Fail closed: cancel running work rather than continue on another directory.
@@ -211,12 +214,13 @@ class Scheduler:
                     t["id"], TaskState.READY, reason="children finished", checkpoint=cp, pending_job={"kind": "step"}
                 )
         elif "awaiting_approval" in cp:
-            ap = self.db.one("SELECT * FROM approvals WHERE id=?", (cp["awaiting_approval"],))
+            with self.db.read() as s:
+                ap = s.get(Approval, cp["awaiting_approval"]).to_dict()
             if ap["status"] == "pending":
                 return
             cp.pop("awaiting_approval")
             if ap["status"] == "approved":
-                job = json.loads(ap["action"]) | {"approval_id": ap["id"]}
+                job = ap["action"] | {"approval_id": ap["id"]}
                 self.tasks.transition(
                     t["id"], TaskState.READY, reason=f"approval {ap['id']} granted", checkpoint=cp, pending_job=job
                 )
@@ -245,10 +249,7 @@ class Scheduler:
             key = t["target_id"] or "_engagement"
             groups.setdefault(key, []).append(plan)
             if key not in weights:
-                row = (
-                    self.db.one("SELECT weight FROM targets WHERE id=?", (t["target_id"],)) if t["target_id"] else None
-                )
-                weights[key] = row["weight"] if row else 1
+                weights[key] = self._target_weight(t["target_id"])
         if not groups:
             return None
         held = self._admit_targets(groups, weights)
@@ -317,8 +318,16 @@ class Scheduler:
         return held
 
     def _target_created_at(self, target_id: str) -> float:
-        row = self.db.one("SELECT created_at FROM targets WHERE id=?", (target_id,))
-        return row["created_at"] if row else 0.0
+        with self.db.read() as s:
+            created = s.scalar(select(Target.created_at).where(Target.id == target_id))
+        return created if created is not None else 0.0
+
+    def _target_weight(self, target_id: str | None) -> int:
+        if not target_id:
+            return 1
+        with self.db.read() as s:
+            weight = s.scalar(select(Target.weight).where(Target.id == target_id))
+        return weight if weight is not None else 1
 
     def _plan(self, t: dict[str, Any], now: float, aging: float) -> Plan | None:
         job = parse_job(t["pending_job"]) or StepJob()

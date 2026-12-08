@@ -33,14 +33,15 @@ def _home(args) -> Path:
 
 def _engagement(db: Database, args) -> str:
     """The engagement named by -e, which must exist, or else the most recent one."""
+    engagements = EngagementService(db)
     if eid := getattr(args, "engagement", None):
-        if not db.one("SELECT 1 FROM engagements WHERE id=?", (eid,)):
+        if not engagements.exists(eid):
             sys.exit(f"no engagement {eid}; see `petai engagement list`")
         return eid
-    rows = db.all("SELECT id FROM engagements ORDER BY created_at DESC LIMIT 1")
-    if not rows:
+    latest = engagements.latest_id()
+    if latest is None:
         sys.exit("no engagement; run `petai engagement create`")
-    return rows[0]["id"]
+    return latest
 
 
 def _print(obj) -> None:
@@ -120,7 +121,7 @@ def _update_engagement(args):
 
 def _list_engagements(args):
     with open_workspace(_home(args), read_only=True) as ws:
-        _print([dict(r) for r in ws.db.all("SELECT id, name, created_at FROM engagements")])
+        _print(EngagementService(ws.db).list())
 
 
 def cmd_target(args):
@@ -134,7 +135,7 @@ def cmd_target(args):
                 )
             )
         else:
-            _print([dict(r) for r in ws.db.all("SELECT * FROM targets WHERE engagement_id=?", (eid,))])
+            _print(engagements.targets(eid))
 
 
 def cmd_task(args):
@@ -184,12 +185,7 @@ def cmd_approvals(args):
     with open_workspace(_home(args), read_only=args.action not in {"approve", "deny"}) as ws:
         approvals = ApprovalService(ws.db)
         if args.action == "list":
-            _print(
-                [
-                    dict(r) | {"action": json.loads(r["action"])}
-                    for r in ws.db.all("SELECT * FROM approvals WHERE status='pending' ORDER BY created_at")
-                ]
-            )
+            _print(approvals.pending())
         else:
             approvals.decide_approval(
                 args.id, args.action == "approve", actor=args.actor or os.environ.get("USER", "human")
@@ -250,8 +246,8 @@ def cmd_lineage(args):
     with open_workspace(_home(args), read_only=True) as ws:
         artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
         for n in artifacts.lineage(args.id):
-            row = ws.db.one("SELECT type, metadata FROM nodes WHERE id=?", (n["id"],))
-            print(f"{'  ' * n['depth']}{n['id']}  {row['type'] if row else '?'}")
+            node = artifacts.node(n["id"])
+            print(f"{'  ' * n['depth']}{n['id']}  {node['type'] if node else '?'}")
 
 
 def cmd_metrics(args):

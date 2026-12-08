@@ -37,13 +37,10 @@ class ExecutionAuthorization:
     def check(self, task: dict, job: ExecJob) -> Decision:
         address = None
         if task["target_id"]:
-            row = self.db.one(
-                "SELECT address FROM targets WHERE id=? AND engagement_id=?",
-                (task["target_id"], task["engagement_id"]),
-            )
-            if row is None:
+            target = self.engagements.target(task["target_id"])
+            if target is None or target["engagement_id"] != task["engagement_id"]:
                 return Decision(allowed=False, reason="target does not belong to the engagement")
-            address = row["address"]
+            address = target["address"]
         decision = self.engagements.policy(task["engagement_id"]).check_exec(
             job.argv,
             target_address=address,

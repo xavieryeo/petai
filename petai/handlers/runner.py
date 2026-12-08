@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from ..artifacts import ArtifactStore, EvidenceError
 from ..db import Database
+from ..engagements import EngagementService
 from ..knowledge import KnowledgeBase
 from ..tasks import TaskRegistry
 from .base import REGISTRY, StepContext, StepOutcome
@@ -87,7 +88,7 @@ class HandlerRunner:
         last = checkpoint.pop("last", None)
         eid, tid = task["engagement_id"], task["id"]
         observations = _Observations(self._knowledge, task)
-        row = self._db.one("SELECT * FROM targets WHERE id=?", (task["target_id"],))
+        target = EngagementService(self._db).target(task["target_id"])
 
         def submit(spec):
             return self._tasks.create(eid, spec, parent_id=tid)
@@ -112,7 +113,7 @@ class HandlerRunner:
             task=deepcopy(task),
             checkpoint=checkpoint,
             last=last,
-            target=dict(row) if row else None,
+            target=target,
             artifacts=_Artifacts(self._artifacts, eid),
             observations=observations,
             children=submit,

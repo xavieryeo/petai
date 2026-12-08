@@ -12,7 +12,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .db import Database, dumps, loads
+from sqlalchemy import func, literal, select
+from sqlalchemy.dialects.sqlite import insert
+
+from .db import Database
+from .orm import Blob, Edge, Node
 
 RELATIONSHIPS = {
     "produced",  # execution/invocation -> artifact
@@ -44,17 +48,25 @@ class ArtifactStore:
             tmp.write_bytes(content)
             tmp.replace(path)
             path.chmod(0o444)
-        self.db.execute(
-            "INSERT OR IGNORE INTO blobs(content_hash, storage_path, size_bytes, mime_type, created_at)"
-            " VALUES (?,?,?,?,?)",
-            (digest, str(path.relative_to(self.root)), len(content), mime_type, time.time()),
-        )
+        with self.db:
+            self.db.session.execute(
+                insert(Blob)
+                .values(
+                    content_hash=digest,
+                    storage_path=str(path.relative_to(self.root)),
+                    size_bytes=len(content),
+                    mime_type=mime_type,
+                    created_at=time.time(),
+                )
+                .on_conflict_do_nothing()
+            )
         return digest
 
     def read_bytes(self, artifact_id: str) -> bytes:
         meta = self.get(artifact_id)
-        blob = self.db.one("SELECT storage_path FROM blobs WHERE content_hash=?", (meta["sha256"],))
-        data = (self.root / blob["storage_path"]).read_bytes()
+        with self.db.read() as s:
+            storage_path = s.scalar(select(Blob.storage_path).where(Blob.content_hash == meta["sha256"]))
+        data = (self.root / storage_path).read_bytes()
         if hashlib.sha256(data).hexdigest() != meta["sha256"]:
             raise IntegrityError(f"{artifact_id}: blob content does not match recorded hash")
         return data
@@ -100,65 +112,65 @@ class ArtifactStore:
         return self.put(json.dumps(obj, indent=2, default=str), mime_type="application/json", **kw)
 
     def get(self, artifact_id: str) -> dict[str, Any]:
-        row = self.db.one("SELECT * FROM nodes WHERE id=? AND type='artifact'", (artifact_id,))
-        if row is None:
+        with self.db.read() as s:
+            node = s.scalar(select(Node).where(Node.id == artifact_id, Node.type == "artifact"))
+        if node is None:
             raise KeyError(artifact_id)
-        return {
-            "id": row["id"],
-            "engagement_id": row["engagement_id"],
-            "created_at": row["created_at"],
-            **loads(row["metadata"]),
-        }
+        return {"id": node.id, "engagement_id": node.engagement_id, "created_at": node.created_at, **node.meta}
 
     def exists(self, artifact_id: str) -> bool:
-        return self.db.one("SELECT 1 FROM nodes WHERE id=? AND type='artifact'", (artifact_id,)) is not None
+        with self.db.read() as s:
+            return s.scalar(select(Node.id).where(Node.id == artifact_id, Node.type == "artifact")) is not None
+
+    def node(self, node_id: str) -> dict[str, Any] | None:
+        """Any graph node: artifact, task, execution, invocation, observation or asset."""
+        with self.db.read() as s:
+            node = s.get(Node, node_id)
+            return node.to_dict() if node else None
 
     # -- graph ----------------------------------------------------------
     def add_node(self, node_id: str, type: str, engagement_id: str, metadata: dict[str, Any]) -> None:
-        self.db.execute(
-            "INSERT INTO nodes(id, type, engagement_id, metadata, created_at) VALUES (?,?,?,?,?)",
-            (node_id, type, engagement_id, dumps(metadata), time.time()),
-        )
+        with self.db:
+            self.db.session.add(
+                Node(id=node_id, type=type, engagement_id=engagement_id, meta=metadata, created_at=time.time())
+            )
 
     def link(self, source: str, destination: str, relationship: str) -> None:
         if relationship not in RELATIONSHIPS:
             raise ValueError(f"unknown relationship {relationship!r}")
-        self.db.execute(
-            "INSERT OR IGNORE INTO edges(source_id, destination_id, relationship, created_at) VALUES (?,?,?,?)",
-            (source, destination, relationship, time.time()),
-        )
+        with self.db:
+            self.db.session.execute(
+                insert(Edge)
+                .values(source_id=source, destination_id=destination, relationship=relationship, created_at=time.time())
+                .on_conflict_do_nothing()
+            )
 
     def edges_from(self, node_id: str, relationship: str | None = None) -> list[tuple[str, str]]:
-        q = "SELECT destination_id, relationship FROM edges WHERE source_id=?"
-        args: tuple = (node_id,)
+        stmt = select(Edge.destination_id, Edge.relationship).where(Edge.source_id == node_id)
         if relationship:
-            q += " AND relationship=?"
-            args += (relationship,)
-        return [(r[0], r[1]) for r in self.db.all(q, args)]
+            stmt = stmt.where(Edge.relationship == relationship)
+        with self.db.read() as s:
+            return [(r[0], r[1]) for r in s.execute(stmt)]
 
     def edges_to(self, node_id: str, relationship: str | None = None) -> list[tuple[str, str]]:
-        q = "SELECT source_id, relationship FROM edges WHERE destination_id=?"
-        args: tuple = (node_id,)
+        stmt = select(Edge.source_id, Edge.relationship).where(Edge.destination_id == node_id)
         if relationship:
-            q += " AND relationship=?"
-            args += (relationship,)
-        return [(r[0], r[1]) for r in self.db.all(q, args)]
+            stmt = stmt.where(Edge.relationship == relationship)
+        with self.db.read() as s:
+            return [(r[0], r[1]) for r in s.execute(stmt)]
 
     def lineage(self, node_id: str, max_depth: int = 20) -> list[dict[str, Any]]:
         """Walk provenance backwards (recursive CTE) from a node."""
-        rows = self.db.all(
-            """
-            WITH RECURSIVE up(id, depth) AS (
-              SELECT ?, 0
-              UNION
-              SELECT e.source_id, up.depth + 1 FROM edges e JOIN up ON e.destination_id = up.id
-              WHERE up.depth < ?
-            )
-            SELECT up.id, MIN(up.depth) AS depth FROM up GROUP BY up.id ORDER BY depth
-            """,
-            (node_id, max_depth),
+        up = select(literal(node_id).label("id"), literal(0).label("depth")).cte("up", recursive=True)
+        up = up.union(
+            select(Edge.source_id, up.c.depth + 1)
+            .join(up, Edge.destination_id == up.c.id)
+            .where(up.c.depth < max_depth)
         )
-        return [{"id": r["id"], "depth": r["depth"]} for r in rows]
+        depth = func.min(up.c.depth).label("depth")
+        with self.db.read() as s:
+            rows = s.execute(select(up.c.id, depth).group_by(up.c.id).order_by(depth))
+            return [{"id": r.id, "depth": r.depth} for r in rows]
 
     # -- excerpts ---------------------------------------------------------
     def excerpt(self, artifact_id: str, selector: dict[str, Any]) -> str:

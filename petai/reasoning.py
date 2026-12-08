@@ -12,6 +12,7 @@ from .artifacts import ArtifactStore
 from .context import ContextResolver
 from .db import Database
 from .models import ModelRequest, ModelResponse, ProviderError, ReasonJob
+from .orm import Invocation
 from .policy import Scope
 from .providers.registry import ProviderRegistry
 from .router import Route
@@ -106,26 +107,23 @@ class ReasoningRunner:
                 mime_type="application/json" if job.response_schema else "text/plain",
             )
         with self.db:
-            self.db.execute(
-                "INSERT INTO invocations(id, task_id, engagement_id, provider, model, status, error_kind,"
-                " context_artifact, response_artifact, session_id, input_tokens, output_tokens, latency_ms,"
-                " created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    inv_id,
-                    task_id,
-                    eid,
-                    route.provider,
-                    route.model,
-                    "error" if error else "ok",
-                    error.kind if error else None,
-                    ctx_art,
-                    resp_art,
-                    resp.session_id if resp else None,
-                    resp.input_tokens if resp else None,
-                    resp.output_tokens if resp else None,
-                    latency,
-                    time.time(),
-                ),
+            self.db.session.add(
+                Invocation(
+                    id=inv_id,
+                    task_id=task_id,
+                    engagement_id=eid,
+                    provider=route.provider,
+                    model=route.model,
+                    status="error" if error else "ok",
+                    error_kind=error.kind if error else None,
+                    context_artifact=ctx_art,
+                    response_artifact=resp_art,
+                    session_id=resp.session_id if resp else None,
+                    input_tokens=resp.input_tokens if resp else None,
+                    output_tokens=resp.output_tokens if resp else None,
+                    latency_ms=latency,
+                    created_at=time.time(),
+                )
             )
             self.artifacts.add_node(
                 inv_id, "invocation", eid, {"provider": route.provider, "model": route.model, "effort": route.effort}
