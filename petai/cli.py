@@ -72,26 +72,43 @@ def _load_scope(path: str) -> Scope:
         raise ScopeFileError(message) from exc
 
 
-# Each command names the actions that write; everything else opens the database
-# read-only, so a new action that writes fails loudly instead of gaining access.
+# Commands open the database read-only unless the action writes, so a new
+# action that writes fails loudly instead of quietly gaining write access.
 def cmd_engagement(args):
-    if args.action == "create" and not args.scope:
+    match args.action:
+        case "create":
+            _create_engagement(args)
+        case "scope":
+            _engagement_scope(args)
+        case "list":
+            _list_engagements(args)
+        case _:
+            raise NotImplementedError(args.action)
+
+
+def _create_engagement(args):
+    if not args.scope:
         message = "engagement create requires --scope FILE"
         raise UsageError(message)
-    # Validate the scope file before opening the database for writing.
-    scope = _load_scope(args.scope) if args.scope and args.action != "list" else None
-    writes = args.action == "create" or (args.action == "scope" and bool(args.scope))
-    with open_workspace(_home(args), read_only=not writes) as ws:
+    scope = _load_scope(args.scope)  # before opening the database, so a bad file writes nothing
+    with open_workspace(_home(args)) as ws:
+        print(EngagementService(ws.db).create_engagement(args.name, scope))
+
+
+def _engagement_scope(args):
+    """Print an engagement's scope; with --scope FILE, replace it first."""
+    new_scope = _load_scope(args.scope) if args.scope else None
+    with open_workspace(_home(args), read_only=new_scope is None) as ws:
         engagements = EngagementService(ws.db)
-        if args.action == "create":
-            print(engagements.create_engagement(args.name, scope))
-        elif args.action == "scope":
-            eid = _engagement(ws.db, args)
-            if scope is not None:
-                engagements.update_scope(eid, scope)
-            _print(engagements.scope(eid).model_dump())
-        else:
-            _print([dict(r) for r in ws.db.all("SELECT id, name, created_at FROM engagements")])
+        eid = _engagement(ws.db, args)
+        if new_scope is not None:
+            engagements.update_scope(eid, new_scope)
+        _print(engagements.scope(eid).model_dump())
+
+
+def _list_engagements(args):
+    with open_workspace(_home(args), read_only=True) as ws:
+        _print([dict(r) for r in ws.db.all("SELECT id, name, created_at FROM engagements")])
 
 
 def cmd_target(args):
