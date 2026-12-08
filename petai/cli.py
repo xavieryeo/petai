@@ -32,8 +32,11 @@ def _home(args) -> Path:
 
 
 def _engagement(db: Database, args) -> str:
-    if getattr(args, "engagement", None):
-        return args.engagement
+    """The engagement named by -e, which must exist, or else the most recent one."""
+    if eid := getattr(args, "engagement", None):
+        if not db.one("SELECT 1 FROM engagements WHERE id=?", (eid,)):
+            sys.exit(f"no engagement {eid}; see `petai engagement list`")
+        return eid
     rows = db.all("SELECT id FROM engagements ORDER BY created_at DESC LIMIT 1")
     if not rows:
         sys.exit("no engagement; run `petai engagement create`")
@@ -72,26 +75,52 @@ def _load_scope(path: str) -> Scope:
         raise ScopeFileError(message) from exc
 
 
-# Each command names the actions that write; everything else opens the database
-# read-only, so a new action that writes fails loudly instead of gaining access.
+# Commands open the database read-only unless the action writes, so a new
+# action that writes fails loudly instead of quietly gaining write access.
 def cmd_engagement(args):
-    if args.action == "create" and not args.scope:
+    match args.action:
+        case "create":
+            _create_engagement(args)
+        case "show":
+            _show_engagement(args)
+        case "update":
+            _update_engagement(args)
+        case "list":
+            _list_engagements(args)
+        case _:
+            raise NotImplementedError(args.action)
+
+
+def _create_engagement(args):
+    if not args.scope:
         message = "engagement create requires --scope FILE"
         raise UsageError(message)
-    # Validate the scope file before opening the database for writing.
-    scope = _load_scope(args.scope) if args.scope and args.action != "list" else None
-    writes = args.action == "create" or (args.action == "scope" and bool(args.scope))
-    with open_workspace(_home(args), read_only=not writes) as ws:
+    scope = _load_scope(args.scope)  # before opening the database, so a bad file writes nothing
+    with open_workspace(_home(args)) as ws:
+        print(EngagementService(ws.db).create_engagement(args.name, scope))
+
+
+def _show_engagement(args):
+    with open_workspace(_home(args), read_only=True) as ws:
+        _print(EngagementService(ws.db).get(_engagement(ws.db, args)))
+
+
+def _update_engagement(args):
+    """Replace an engagement's scope; print the old and new scope."""
+    if not args.scope:
+        message = "engagement update requires --scope FILE"
+        raise UsageError(message)
+    new_scope = _load_scope(args.scope)  # before opening the database, so a bad file writes nothing
+    with open_workspace(_home(args)) as ws:
         engagements = EngagementService(ws.db)
-        if args.action == "create":
-            print(engagements.create_engagement(args.name, scope))
-        elif args.action == "scope":
-            eid = _engagement(ws.db, args)
-            if scope is not None:
-                engagements.update_scope(eid, scope)
-            _print(engagements.scope(eid).model_dump())
-        else:
-            _print([dict(r) for r in ws.db.all("SELECT id, name, created_at FROM engagements")])
+        eid = _engagement(ws.db, args)
+        old_scope = engagements.update_scope(eid, new_scope)
+        _print({"old": old_scope.model_dump(), "new": engagements.scope(eid).model_dump()})
+
+
+def _list_engagements(args):
+    with open_workspace(_home(args), read_only=True) as ws:
+        _print([dict(r) for r in ws.db.all("SELECT id, name, created_at FROM engagements")])
 
 
 def cmd_target(args):
@@ -262,9 +291,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init").set_defaults(fn=cmd_init)
 
     e = sub.add_parser("engagement")
-    e.add_argument("action", choices=["create", "list", "scope"])
+    e.add_argument("action", choices=["create", "list", "show", "update"])
     e.add_argument("--name", default="engagement")
-    e.add_argument("--scope", help="JSON scope file")
+    e.add_argument("--scope", help="JSON scope file (create, update)")
     e.set_defaults(fn=cmd_engagement)
 
     t = sub.add_parser("target")
