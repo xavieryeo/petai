@@ -5,7 +5,7 @@ from contextlib import contextmanager
 import pytest
 
 from petai import cli
-from petai.workspace import initialize_workspace
+from petai.workspace import initialize_workspace, open_workspace
 
 # Every subcommand action, and whether it may write to the database.
 ACCESS = {
@@ -41,7 +41,9 @@ class Opened(Exception):
 
 
 @pytest.fixture
-def opened(monkeypatch):
+def opened(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "scope.json").write_text("{}")
     modes = []
 
     @contextmanager
@@ -110,3 +112,60 @@ def test_engagement_scope_shows_and_updates_through_the_cli(tmp_path, capsys):
     scope_file.write_text(json.dumps({"include": ["10.0.1.0/24"]}))
     cli.main(["--home", str(home), "-e", eid, "engagement", "scope", "--scope", str(scope_file)])
     assert json.loads(capsys.readouterr().out)["include"] == ["10.0.1.0/24"]
+
+
+@pytest.fixture
+def workspace(tmp_path):
+    home = tmp_path / "ws"
+    initialize_workspace(home)
+    return home
+
+
+def _engagements(home):
+    with open_workspace(home, read_only=True) as ws:
+        return ws.db.all("SELECT id FROM engagements")
+
+
+def test_engagement_create_without_scope_is_a_usage_error(workspace, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--home", str(workspace), "engagement", "create"])
+    assert exit_info.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage:" in err
+    assert "engagement create requires --scope FILE" in err
+    assert _engagements(workspace) == []
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (None, "cannot read scope file"),
+        ("{bad", "is not valid JSON"),
+        ('{"include": "10.0.0.1"}', "is not a valid scope"),
+    ],
+)
+def test_bad_scope_file_is_reported_without_writing(workspace, tmp_path, capsys, content, message):
+    scope_file = tmp_path / "scope.json"
+    if content is not None:
+        scope_file.write_text(content)
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--home", str(workspace), "engagement", "create", "--scope", str(scope_file)])
+    assert exit_info.value.code == 1
+    err = capsys.readouterr().err
+    assert message in err
+    assert "Traceback" not in err
+    assert _engagements(workspace) == []
+
+
+def test_bad_scope_file_leaves_the_existing_scope_unchanged(workspace, tmp_path, capsys):
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"include": ["10.0.0.0/24"]}))
+    cli.main(["--home", str(workspace), "engagement", "create", "--scope", str(good)])
+    eid = capsys.readouterr().out.strip()
+    bad = tmp_path / "bad.json"
+    bad.write_text("{bad")
+    with pytest.raises(SystemExit):
+        cli.main(["--home", str(workspace), "-e", eid, "engagement", "scope", "--scope", str(bad)])
+    capsys.readouterr()
+    cli.main(["--home", str(workspace), "-e", eid, "engagement", "scope"])
+    assert json.loads(capsys.readouterr().out)["include"] == ["10.0.0.0/24"]
