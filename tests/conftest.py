@@ -72,7 +72,7 @@ class WorkspaceCase:
             initialize_workspace(home, config)
         self._context = open_workspace(home)
         workspace = self._context.__enter__()
-        self.workspace = Workspace(workspace.home, config or workspace.config, workspace.db)
+        self.workspace = Workspace(workspace.home, workspace.db, config or workspace.config)
         self.home, self.config, self.db = self.workspace.home, self.workspace.config, self.workspace.db
         self.providers = providers or {}
         self.artifacts = ArtifactStore(self.db, self.home / "artifacts")

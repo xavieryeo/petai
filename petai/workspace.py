@@ -2,7 +2,8 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 from .config import Config
@@ -13,8 +14,15 @@ from .run_lock import workspace_lock
 @dataclass(frozen=True)
 class Workspace:
     home: Path
-    config: Config
     db: Database
+    preloaded_config: Config | None = field(default=None, repr=False)
+
+    @cached_property
+    def config(self) -> Config:
+        """Loaded on first use: only scheduling needs it, so a bad petai.toml cannot break other commands."""
+        if self.preloaded_config is not None:
+            return self.preloaded_config
+        return Config.load(self.home / "petai.toml")
 
 
 def initialize_workspace(home: str | Path, config: Config | None = None) -> None:
@@ -40,9 +48,8 @@ def open_workspace(home: str | Path, *, read_only: bool = False) -> Iterator[Wor
     if not (home / "state.db").is_file():
         message = f"no workspace at {home}; run `petai init` first"
         raise FileNotFoundError(message)
-    config = Config.load(home / "petai.toml")
     db = Database.open_existing(home / "state.db", read_only=read_only)
     try:
-        yield Workspace(home, config, db)
+        yield Workspace(home, db)
     finally:
         db.close()

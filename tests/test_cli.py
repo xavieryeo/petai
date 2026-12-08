@@ -1,5 +1,6 @@
 import argparse
 import json
+import tomllib
 from contextlib import contextmanager
 
 import pytest
@@ -232,3 +233,13 @@ def test_unknown_engagement_is_reported_and_nothing_is_written(workspace, tmp_pa
         assert ws.db.one("SELECT COUNT(*) n FROM events")["n"] == before
     assert not export_dir.exists()
 
+
+def test_only_scheduling_reads_the_config(workspace, tmp_path, capsys):
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text("{}")
+    (workspace / "petai.toml").write_text("this is = = broken\n")
+    cli.main(["--home", str(workspace), "engagement", "create", "--scope", str(scope_file)])
+    cli.main(["--home", str(workspace), "engagement", "list"])
+    assert len(json.loads(capsys.readouterr().out.split("\n", 1)[1])) == 1
+    with pytest.raises(tomllib.TOMLDecodeError):
+        cli.main(["--home", str(workspace), "run", "--fake"])
