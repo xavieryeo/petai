@@ -33,6 +33,17 @@ class EngagementService:
             )
         return old
 
+    def get(self, engagement_id: str) -> dict:
+        row = self.db.one("SELECT id, name, created_at, scope_json FROM engagements WHERE id=?", (engagement_id,))
+        if row is None:
+            raise KeyError(engagement_id)
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "created_at": row["created_at"],
+            "scope": Scope.model_validate_json(row["scope_json"]).model_dump(),
+        }
+
     def scope(self, engagement_id: str) -> Scope:
         row = self.db.one("SELECT scope_json FROM engagements WHERE id=?", (engagement_id,))
         if row is None:

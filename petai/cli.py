@@ -81,8 +81,10 @@ def cmd_engagement(args):
     match args.action:
         case "create":
             _create_engagement(args)
-        case "scope":
-            _engagement_scope(args)
+        case "show":
+            _show_engagement(args)
+        case "update":
+            _update_engagement(args)
         case "list":
             _list_engagements(args)
         case _:
@@ -98,15 +100,20 @@ def _create_engagement(args):
         print(EngagementService(ws.db).create_engagement(args.name, scope))
 
 
-def _engagement_scope(args):
-    """Print an engagement's scope; with --scope FILE, replace it and print old and new."""
-    new_scope = _load_scope(args.scope) if args.scope else None
-    with open_workspace(_home(args), read_only=new_scope is None) as ws:
+def _show_engagement(args):
+    with open_workspace(_home(args), read_only=True) as ws:
+        _print(EngagementService(ws.db).get(_engagement(ws.db, args)))
+
+
+def _update_engagement(args):
+    """Replace an engagement's scope; print the old and new scope."""
+    if not args.scope:
+        message = "engagement update requires --scope FILE"
+        raise UsageError(message)
+    new_scope = _load_scope(args.scope)  # before opening the database, so a bad file writes nothing
+    with open_workspace(_home(args)) as ws:
         engagements = EngagementService(ws.db)
         eid = _engagement(ws.db, args)
-        if new_scope is None:
-            _print(engagements.scope(eid).model_dump())
-            return
         old_scope = engagements.update_scope(eid, new_scope)
         _print({"old": old_scope.model_dump(), "new": engagements.scope(eid).model_dump()})
 
@@ -284,9 +291,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init").set_defaults(fn=cmd_init)
 
     e = sub.add_parser("engagement")
-    e.add_argument("action", choices=["create", "list", "scope"])
+    e.add_argument("action", choices=["create", "list", "show", "update"])
     e.add_argument("--name", default="engagement")
-    e.add_argument("--scope", help="JSON scope file")
+    e.add_argument("--scope", help="JSON scope file (create, update)")
     e.set_defaults(fn=cmd_engagement)
 
     t = sub.add_parser("target")

@@ -76,7 +76,7 @@ def test_commands_only_construct_their_dependencies_and_close_databases(tmp_path
     monkeypatch.setattr(Database, "__init__", record_open)
     for command in (
         ["engagement", "list"],
-        ["engagement", "scope"],
+        ["engagement", "show"],
         ["target", "list"],
         ["task", "list"],
         ["approvals", "list"],
