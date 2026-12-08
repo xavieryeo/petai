@@ -111,6 +111,12 @@ def test_engagement_scope_shows_and_updates_through_the_cli(tmp_path, capsys):
 
     scope_file.write_text(json.dumps({"include": ["10.0.1.0/24"]}))
     cli.main(["--home", str(home), "-e", eid, "engagement", "scope", "--scope", str(scope_file)])
+    replaced = json.loads(capsys.readouterr().out)
+    assert list(replaced) == ["old", "new"]
+    assert replaced["old"]["include"] == ["10.0.0.0/24"]
+    assert replaced["new"]["include"] == ["10.0.1.0/24"]
+
+    cli.main(["--home", str(home), "-e", eid, "engagement", "scope"])
     assert json.loads(capsys.readouterr().out)["include"] == ["10.0.1.0/24"]
 
 

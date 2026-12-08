@@ -96,14 +96,18 @@ def _create_engagement(args):
 
 
 def _engagement_scope(args):
-    """Print an engagement's scope; with --scope FILE, replace it first."""
+    """Print an engagement's scope; with --scope FILE, replace it and print old and new."""
     new_scope = _load_scope(args.scope) if args.scope else None
     with open_workspace(_home(args), read_only=new_scope is None) as ws:
         engagements = EngagementService(ws.db)
         eid = _engagement(ws.db, args)
-        if new_scope is not None:
+        if new_scope is None:
+            _print(engagements.scope(eid).model_dump())
+            return
+        with ws.db:  # read and replace in one transaction, so "old" is what was replaced
+            old_scope = engagements.scope(eid)
             engagements.update_scope(eid, new_scope)
-        _print(engagements.scope(eid).model_dump())
+        _print({"old": old_scope.model_dump(), "new": engagements.scope(eid).model_dump()})
 
 
 def _list_engagements(args):
