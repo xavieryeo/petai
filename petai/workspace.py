@@ -1,6 +1,6 @@
 """Workspace resources; opening existing state never creates or migrates it."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -43,7 +43,7 @@ def initialize_workspace(home: str | Path, config: Config | None = None) -> None
 
 
 @contextmanager
-def open_workspace(home: str | Path, *, read_only: bool = False) -> Iterator[Workspace]:
+def open_workspace(home: str | Path, *, read_only: bool = False) -> Generator[Workspace]:
     home = Path(home)
     if not (home / "petai.db").is_file():
         message = f"no workspace at {home}; run `petai init` first"
