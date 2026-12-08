@@ -11,6 +11,8 @@ dependencies = [
     "pydantic>=2.6",
     "claude-agent-sdk>=0.2",
     "tomli-w>=1.2",
+    "sqlalchemy>=2.1",
+    "alembic>=1.16",
 ]
 
 [project.scripts]
@@ -21,6 +23,10 @@ dev = ["httpx2", "pytest", "ruff"]
 
 [tool.setuptools.packages.find]
 include = ["petai*"]
+
+[tool.setuptools.package-data]
+# Alembic loads revisions as files, so they ship as package data.
+"petai.migrations" = ["script.py.mako", "versions/*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

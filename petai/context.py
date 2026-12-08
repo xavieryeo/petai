@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy import select
+
 from .artifacts import ArtifactStore
-from .db import Database, loads
+from .db import Database
 from .knowledge import KnowledgeBase
+from .orm import Execution, Target, Task
 
 
 class ContextResolver:
@@ -22,15 +25,25 @@ class ContextResolver:
     def build(
         self, task: dict[str, Any], *, scope: dict[str, Any], extra: dict[str, Any] | None = None
     ) -> dict[str, Any]:
-        ancestors = []
-        for aid in task["ancestor_ids"]:
-            r = self.db.one("SELECT id, type, objective, state FROM tasks WHERE id=?", (aid,))
-            if r:
-                ancestors.append(dict(r))
-        target = None
-        if task["target_id"]:
-            r = self.db.one("SELECT id, name, address FROM targets WHERE id=?", (task["target_id"],))
-            target = dict(r) if r else None
+        with self.db.read() as s:
+            ancestors = []
+            for aid in task["ancestor_ids"]:
+                ancestor = s.get(Task, aid)
+                if ancestor:
+                    ancestors.append(
+                        {
+                            "id": ancestor.id,
+                            "type": ancestor.type,
+                            "objective": ancestor.objective,
+                            "state": ancestor.state,
+                        }
+                    )
+            target = None
+            if task["target_id"]:
+                found = s.get(Target, task["target_id"])
+                target = {"id": found.id, "name": found.name, "address": found.address} if found else None
+            stmt = select(Execution).where(Execution.task_id == task["id"]).order_by(Execution.created_at.desc())
+            task_executions = list(s.scalars(stmt))
 
         # Relevant knowledge: this target's live observations, newest first.
         obs = self.knowledge.query(task["engagement_id"], target_id=task["target_id"])
@@ -40,17 +53,17 @@ class ContextResolver:
 
         # This task's executions, newest first, with full numbered output.
         executions = []
-        for r in self.db.all("SELECT * FROM executions WHERE task_id=? ORDER BY created_at DESC", (task["id"],)):
+        for r in task_executions:
             item = {
-                "execution_id": r["id"],
-                "argv": loads(r["argv"]),
-                "status": r["status"],
-                "exit_code": r["exit_code"],
-                "error": r["error"],
+                "execution_id": r.id,
+                "argv": list(r.argv),
+                "status": r.status,
+                "exit_code": r.exit_code,
+                "error": r.error,
             }
-            if r["stdout_artifact"]:
-                text = self.artifacts.read_text(r["stdout_artifact"])
-                item["stdout_artifact"] = r["stdout_artifact"]
+            if r.stdout_artifact:
+                text = self.artifacts.read_text(r.stdout_artifact)
+                item["stdout_artifact"] = r.stdout_artifact
                 item["stdout"] = _number_lines(text)
             executions.append(item)
 

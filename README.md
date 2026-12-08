@@ -9,6 +9,7 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 | Engine | Module | Responsibility |
 | --- | --- | --- |
 | Workspace | `petai/workspace.py` | Paths, loaded configuration and one scoped database connection; explicit initialization and migration |
+| Database | `petai/db.py`, `petai/orm.py`, `petai/migrations/` | SQLAlchemy models and transactions over one SQLite connection; Alembic migrations |
 | Composition | `petai/bootstrap.py`, `petai/cli.py` | Construct only the services needed by a command; build a fresh scheduler for each run |
 | Engagements / approvals | `petai/engagements.py`, `petai/approvals.py` | Scope, targets and durable human decisions |
 | Task registry | `petai/tasks.py` | Persistent DAG, materialised ancestry paths, state machine, idempotency keys |
@@ -31,6 +32,10 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 `Workspace` has only `home`, `config`, and `db`. The former `Runtime` API and `StepContext.rt` have been removed. Components receive explicit dependencies; no component looks up services through the workspace. These Python boundaries prevent accidental access, but do not sandbox hostile handlers or subprocesses.
 
 Storage: `state.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutable blobs), `exports/` (generated Markdown).
+
+Application code reaches the database through SQLAlchemy models (`petai/orm.py`). Every access runs in an explicit transaction: `with db:` for writes (`BEGIN IMMEDIATE`, nestable) and `with db.read():` for reads. The session never starts one by itself, so a query outside both fails instead of holding a lock or losing a write. Each transaction ends with the session cleared, so a long-running scheduler always reads current rows, including changes made by the CLI. Services return plain dicts with JSON columns decoded; those are copies, so callers can change them and pass them back. The raw `db.execute`, `db.one` and `db.all` helpers remain for tests and diagnostics, and a test keeps them out of application code.
+
+Alembic owns the schema (`petai/migrations/versions/`). `petai init` applies migrations in-process under the workspace lock; there is no `alembic.ini`. To add a migration, write a revision in `petai/migrations/versions/` with `down_revision` set to the current head and update the models; `tests/test_orm.py` fails if the models and the migrated schema differ. Revision `0001` is the pre-Alembic schema v3 verbatim. Workspaces from earlier releases are upgraded to v3 if needed, stamped at `0001`, then migrated forward; their history is preserved. Revision `0002` records schema version 4 in `meta`, which earlier releases refuse to open or re-initialize.
 
 ### Workspace and run lifecycle
 

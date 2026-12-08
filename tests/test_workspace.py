@@ -64,7 +64,7 @@ def test_commands_only_construct_their_dependencies_and_close_databases(tmp_path
     with open_workspace(tmp_path) as ws:
         EngagementService(ws.db).create_engagement("test", scope())
         ProviderStateStore(ws.db).pause_provider("claude", 3600, "test")
-    monkeypatch.setattr(Database, "init_schema", forbidden)
+    monkeypatch.setattr(Database, "migrate", forbidden)
     opened, modes = [], []
     original = Database.__init__
 
