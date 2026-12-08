@@ -32,8 +32,11 @@ def _home(args) -> Path:
 
 
 def _engagement(db: Database, args) -> str:
-    if getattr(args, "engagement", None):
-        return args.engagement
+    """The engagement named by -e, which must exist, or else the most recent one."""
+    if eid := getattr(args, "engagement", None):
+        if not db.one("SELECT 1 FROM engagements WHERE id=?", (eid,)):
+            sys.exit(f"no engagement {eid}; see `petai engagement list`")
+        return eid
     rows = db.all("SELECT id FROM engagements ORDER BY created_at DESC LIMIT 1")
     if not rows:
         sys.exit("no engagement; run `petai engagement create`")
