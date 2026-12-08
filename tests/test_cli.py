@@ -191,3 +191,36 @@ def test_bad_scope_file_leaves_the_existing_scope_unchanged(workspace, tmp_path,
     capsys.readouterr()
     cli.main(["--home", str(workspace), "-e", eid, "engagement", "scope"])
     assert json.loads(capsys.readouterr().out)["include"] == ["10.0.0.0/24"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["engagement", "scope"],
+        ["engagement", "scope", "--scope", "SCOPE"],
+        ["target", "list"],
+        ["target", "add", "10.0.0.1"],
+        ["task", "list"],
+        ["task", "add", "--objective", "x"],
+        ["obs", "list"],
+        ["export", "--out", "EXPORT"],
+    ],
+)
+def test_unknown_engagement_is_reported_and_nothing_is_written(workspace, tmp_path, capsys, argv):
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps({"include": ["10.0.0.0/8"]}))
+    export_dir = tmp_path / "export"
+    argv = [{"SCOPE": str(scope_file), "EXPORT": str(export_dir)}.get(a, a) for a in argv]
+    cli.main(["--home", str(workspace), "engagement", "create", "--scope", str(scope_file)])
+    capsys.readouterr()
+    with open_workspace(workspace, read_only=True) as ws:
+        before = ws.db.one("SELECT COUNT(*) n FROM events")["n"]
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--home", str(workspace), "-e", "ENG-9999", *argv])
+
+    assert exit_info.value.code == "no engagement ENG-9999; see `petai engagement list`"
+    assert "Traceback" not in capsys.readouterr().err
+    with open_workspace(workspace, read_only=True) as ws:
+        assert ws.db.one("SELECT COUNT(*) n FROM events")["n"] == before
+    assert not export_dir.exists()
