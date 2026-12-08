@@ -104,9 +104,7 @@ def _engagement_scope(args):
         if new_scope is None:
             _print(engagements.scope(eid).model_dump())
             return
-        with ws.db:  # read and replace in one transaction, so "old" is what was replaced
-            old_scope = engagements.scope(eid)
-            engagements.update_scope(eid, new_scope)
+        old_scope = engagements.update_scope(eid, new_scope)
         _print({"old": old_scope.model_dump(), "new": engagements.scope(eid).model_dump()})
 
 
