@@ -41,8 +41,14 @@ def _engagement(db: Database, args) -> str:
     return latest
 
 
-def _print(obj) -> None:
+def _print_json(obj) -> None:
+    """Records, for people and for `jq`."""
     print(json.dumps(obj, indent=2, default=str))
+
+
+def _print_id(new_id: str) -> None:
+    """The bare ID of something just created, so scripts can capture it."""
+    print(new_id)
 
 
 def cmd_init(args):
@@ -74,12 +80,12 @@ def cmd_engagement(args):
 def _create_engagement(args):
     engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
     with open_workspace(_home(args)) as ws:
-        print(EngagementService(ws.db).create_engagement(engagement.name, engagement.scope))
+        _print_id(EngagementService(ws.db).create_engagement(engagement.name, engagement.scope))
 
 
 def _show_engagement(args):
     with open_workspace(_home(args), read_only=True) as ws:
-        _print(EngagementService(ws.db).get(_engagement(ws.db, args)))
+        _print_json(EngagementService(ws.db).get(_engagement(ws.db, args)))
 
 
 def _update_engagement(args):
@@ -90,7 +96,7 @@ def _update_engagement(args):
         eid = _engagement(ws.db, args)
         old = engagements.update(eid, name=engagement.name, scope=engagement.scope)
         current = engagements.get(eid)
-        _print({"old": old, "new": {"name": current["name"], "scope": current["scope"]}})
+        _print_json({"old": old, "new": {"name": current["name"], "scope": current["scope"]}})
 
 
 def _engagement_file(args) -> EngagementFile:
@@ -102,7 +108,7 @@ def _engagement_file(args) -> EngagementFile:
 
 def _list_engagements(args):
     with open_workspace(_home(args), read_only=True) as ws:
-        _print(EngagementService(ws.db).list())
+        _print_json(EngagementService(ws.db).list())
 
 
 def cmd_target(args):
@@ -110,13 +116,10 @@ def cmd_target(args):
         engagements = EngagementService(ws.db)
         eid = _engagement(ws.db, args)
         if args.action == "add":
-            print(
-                engagements.add_target(
-                    eid, args.address, args.name, args.weight, artifacts=ArtifactStore(ws.db, ws.home / "artifacts")
-                )
-            )
+            artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
+            _print_id(engagements.add_target(eid, args.address, args.name, args.weight, artifacts=artifacts))
         else:
-            _print(engagements.targets(eid))
+            _print_json(engagements.targets(eid))
 
 
 def cmd_task(args):
@@ -136,11 +139,11 @@ def cmd_task(args):
                 params=json.loads(args.params) if args.params else {},
                 idempotency_key=args.key,
             )
-            print(tasks.create(eid, spec))
+            _print_id(tasks.create(eid, spec))
         elif args.action == "cancel":
-            _print(tasks.request_cancel(args.id))
+            _print_json(tasks.request_cancel(args.id))
         elif args.action == "show":
-            _print(tasks.get(args.id))
+            _print_json(tasks.get(args.id))
         else:
             for t in tasks.list(engagement_id=eid):
                 indent = "  " * t["depth"]
@@ -159,14 +162,14 @@ async def run_workspace(args):
 
 
 def cmd_run(args):
-    _print(asyncio.run(run_workspace(args)))
+    _print_json(asyncio.run(run_workspace(args)))
 
 
 def cmd_approvals(args):
     with open_workspace(_home(args), read_only=args.action not in {"approve", "deny"}) as ws:
         approvals = ApprovalService(ws.db)
         if args.action == "list":
-            _print(approvals.pending())
+            _print_json(approvals.pending())
         else:
             approvals.decide_approval(
                 args.id, args.action == "approve", actor=args.actor or os.environ.get("USER", "human")
@@ -193,7 +196,7 @@ def cmd_obs(args):
                 for e in knowledge.evidence_for(args.id)
             ]
             o["integrity_problems"] = knowledge.verify(args.id)
-            _print(o)
+            _print_json(o)
         elif args.action == "review":
             o = knowledge.get(args.id)
             spec = TaskSpec(
@@ -204,7 +207,7 @@ def cmd_obs(args):
                 params={"observation_id": args.id},
                 idempotency_key=f"review:{args.id}",
             )
-            print(TaskRegistry(ws.db).create(eid, spec))
+            _print_id(TaskRegistry(ws.db).create(eid, spec))
         elif args.action in ("validate", "reject"):
             knowledge.set_status(
                 args.id,
@@ -233,7 +236,7 @@ def cmd_lineage(args):
 
 def cmd_metrics(args):
     with open_workspace(_home(args), read_only=True) as ws:
-        _print(metrics(ws.db))
+        _print_json(metrics(ws.db))
 
 
 def cmd_export(args):
@@ -256,7 +259,7 @@ def cmd_provider(args):
         state = ProviderStateStore(ws.db)
         if args.action == "resume":
             state.resume_provider(args.name)
-        _print(state.status())
+        _print_json(state.status())
 
 
 def build_parser() -> argparse.ArgumentParser:
