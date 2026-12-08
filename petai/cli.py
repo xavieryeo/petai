@@ -10,17 +10,14 @@ import sys
 import time
 from pathlib import Path
 
-from pydantic import ValidationError
-
 from .approvals import ApprovalService
 from .artifacts import ArtifactStore
 from .bootstrap import build_scheduler
 from .db import Database, SchemaError
-from .engagements import EngagementService
+from .engagements import EngagementFile, EngagementFileError, EngagementService, load_engagement_file
 from .knowledge import KnowledgeBase
 from .models import Budget, TaskSpec
 from .observe import explain, export_obsidian, metrics
-from .policy import Scope
 from .provider_state import ProviderStateStore
 from .run_lock import SchedulerLocked, WorkspaceMoved
 from .tasks import TaskRegistry
@@ -58,24 +55,6 @@ class UsageError(Exception):
     """Arguments argparse cannot validate on its own; reported with the usage line."""
 
 
-class ScopeFileError(Exception):
-    """A --scope file that cannot be read or is not a valid scope."""
-
-
-def _load_scope(path: str) -> Scope:
-    try:
-        return Scope.model_validate(json.loads(Path(path).read_text()))
-    except OSError as exc:
-        message = f"cannot read scope file {path}: {exc.strerror or exc}"
-        raise ScopeFileError(message) from exc
-    except json.JSONDecodeError as exc:
-        message = f"scope file {path} is not valid JSON: {exc}"
-        raise ScopeFileError(message) from exc
-    except ValidationError as exc:
-        message = f"scope file {path} is not a valid scope:\n{exc}"
-        raise ScopeFileError(message) from exc
-
-
 # Commands open the database read-only unless the action writes, so a new
 # action that writes fails loudly instead of quietly gaining write access.
 def cmd_engagement(args):
@@ -93,12 +72,9 @@ def cmd_engagement(args):
 
 
 def _create_engagement(args):
-    if not args.scope:
-        message = "engagement create requires --scope FILE"
-        raise UsageError(message)
-    scope = _load_scope(args.scope)  # before opening the database, so a bad file writes nothing
+    engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
     with open_workspace(_home(args)) as ws:
-        print(EngagementService(ws.db).create_engagement(args.name, scope))
+        print(EngagementService(ws.db).create_engagement(engagement.name, engagement.scope))
 
 
 def _show_engagement(args):
@@ -107,16 +83,21 @@ def _show_engagement(args):
 
 
 def _update_engagement(args):
-    """Replace an engagement's scope; print the old and new scope."""
-    if not args.scope:
-        message = "engagement update requires --scope FILE"
-        raise UsageError(message)
-    new_scope = _load_scope(args.scope)  # before opening the database, so a bad file writes nothing
+    """Make an engagement match its file; print the old and new name and scope."""
+    engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
     with open_workspace(_home(args)) as ws:
         engagements = EngagementService(ws.db)
         eid = _engagement(ws.db, args)
-        old_scope = engagements.update_scope(eid, new_scope)
-        _print({"old": old_scope.model_dump(), "new": engagements.scope(eid).model_dump()})
+        old = engagements.update(eid, name=engagement.name, scope=engagement.scope)
+        current = engagements.get(eid)
+        _print({"old": old, "new": {"name": current["name"], "scope": current["scope"]}})
+
+
+def _engagement_file(args) -> EngagementFile:
+    if not args.file:
+        message = f"engagement {args.action} requires --file FILE (a TOML engagement file)"
+        raise UsageError(message)
+    return load_engagement_file(args.file)
 
 
 def _list_engagements(args):
@@ -288,8 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     e = sub.add_parser("engagement")
     e.add_argument("action", choices=["create", "list", "show", "update"])
-    e.add_argument("--name", default="engagement")
-    e.add_argument("--scope", help="JSON scope file (create, update)")
+    e.add_argument("--file", help="TOML engagement file: name and [scope] (create, update)")
     e.set_defaults(fn=cmd_engagement)
 
     t = sub.add_parser("target")
@@ -367,7 +347,7 @@ def main(argv: list[str] | None = None) -> None:
         args.fn(args)
     except UsageError as exc:
         p.error(str(exc))
-    except (FileNotFoundError, SchemaError, SchedulerLocked, WorkspaceMoved, ScopeFileError) as exc:
+    except (FileNotFoundError, SchemaError, SchedulerLocked, WorkspaceMoved, EngagementFileError) as exc:
         p.exit(1, f"{exc}\n")
 
 

@@ -28,15 +28,13 @@ def prepare_execution(case, job=None, *, approval=False):
     return eid, tid, job, authorization, Executor(case.db, case.artifacts, authorization)
 
 
-@pytest.mark.parametrize("change", ["scope", "window", "cancel", "deadline", "action", "budget"])
+@pytest.mark.parametrize("change", ["scope", "cancel", "deadline", "action", "budget"])
 def test_executor_revalidates_current_authority_before_spawning(tmp_path, monkeypatch, change):
     case, _ = make_case(tmp_path)
     eid, tid, job, authorization, executor = prepare_execution(case)
     request = authorization.authorize(tid, job)
     if change == "scope":
         case.engagements.update_scope(eid, scope(allowed_tools=[]))
-    elif change == "window":
-        case.engagements.update_scope(eid, scope(not_after=time.time() - 1))
     elif change == "cancel":
         case.tasks.request_cancel(tid)
     elif change == "deadline":

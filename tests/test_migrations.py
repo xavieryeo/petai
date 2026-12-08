@@ -1,10 +1,12 @@
 import json
 
+import pytest
 from conftest import WorkspaceCase, make_case, run, scope
 
-from petai.db import SCHEMA_VERSION
+from petai.db import SCHEMA_VERSION, SchemaError
+from petai.engagements import EngagementService
 from petai.models import ReasonJob, TaskSpec, TaskState
-from petai.workspace import initialize_workspace
+from petai.workspace import initialize_workspace, open_workspace
 
 
 def test_v1_workspace_preserves_history_and_resumes_reasoning(tmp_path):
@@ -92,3 +94,40 @@ def test_v2_workspace_clears_circuit_pause_and_preserves_other_pauses(tmp_path):
     assert not rt.provider_state.provider_paused("auth")[0]
     assert rt.db.one("PRAGMA integrity_check")[0] == "ok"
     rt.close()
+
+
+def test_scope_time_window_is_removed_and_a_set_window_is_journalled(tmp_path):
+    initialize_workspace(tmp_path)
+    scopes = {
+        "ENG-0001": {"include": ["10.0.0.0/24"], "not_before": 1700000000.0, "not_after": None},
+        "ENG-0002": {"include": ["10.0.1.0/24"], "not_before": None, "not_after": None},
+        "ENG-0003": {"include": ["10.0.2.0/24"]},
+    }
+    with open_workspace(tmp_path) as ws:
+        # Back to revision 0002, when scopes still had a time window.
+        ws.db.execute("UPDATE alembic_version SET version_num='0002'")
+        for eid, scope in scopes.items():
+            ws.db.execute(
+                "INSERT INTO engagements VALUES (?, ?, ?, 1.0)",
+                (eid, eid.lower(), json.dumps(scope, separators=(",", ":"))),
+            )
+    with pytest.raises(SchemaError, match="revision 0002; expected 0003"), open_workspace(tmp_path):
+        pytest.fail("workspace at 0002 opened without migrating")
+
+    initialize_workspace(tmp_path)
+
+    with open_workspace(tmp_path, read_only=True) as ws:
+        stored = {r["id"]: json.loads(r["scope_json"]) for r in ws.db.all("SELECT id, scope_json FROM engagements")}
+        assert stored == {
+            "ENG-0001": {"include": ["10.0.0.0/24"]},
+            "ENG-0002": {"include": ["10.0.1.0/24"]},
+            "ENG-0003": {"include": ["10.0.2.0/24"]},
+        }
+        events = ws.db.all("SELECT engagement_id, data FROM events WHERE kind='engagement.scope_updated'")
+        assert [e["engagement_id"] for e in events] == ["ENG-0001"]  # only the window that was set
+        data = json.loads(events[0]["data"])
+        assert data["old"] == scopes["ENG-0001"]
+        assert data["new"] == {"include": ["10.0.0.0/24"]}
+        assert "migration 0003" in data["reason"]
+        engagements = EngagementService(ws.db)
+        assert engagements.scope("ENG-0001").include == ["10.0.0.0/24"]  # loads under the strict model

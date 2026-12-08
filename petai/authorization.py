@@ -41,11 +41,7 @@ class ExecutionAuthorization:
             if target is None or target["engagement_id"] != task["engagement_id"]:
                 return Decision(allowed=False, reason="target does not belong to the engagement")
             address = target["address"]
-        decision = self.engagements.policy(task["engagement_id"]).check_exec(
-            job.argv,
-            target_address=address,
-            now=time.time(),
-        )
+        decision = self.engagements.policy(task["engagement_id"]).check_exec(job.argv, target_address=address)
         if not decision.allowed:
             return decision
         if job.approval_id:

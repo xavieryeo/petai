@@ -18,12 +18,12 @@ def test_policy_scope():
     assert not p.host_in_scope("10.0.1.1")
     assert p.host_in_scope("app.lab.test")
     assert not p.host_in_scope("lab.test.evil.com")
-    assert p.check_exec(["echo", "10.0.0.7"], target_address="10.0.0.7", now=0).allowed
-    assert not p.check_exec(["echo", "10.0.0.7", "8.8.8.8"], target_address="10.0.0.7", now=0).allowed
-    assert not p.check_exec(["echo", "http://evil.example.com/x"], target_address=None, now=0).allowed
-    assert not p.check_exec(["curl", "10.0.0.7"], target_address=None, now=0).allowed
-    assert not p.check_exec(["echo", "--delete"], target_address=None, now=0).allowed
-    assert p.check_exec(["true"], target_address=None, now=0).needs_approval
+    assert p.check_exec(["echo", "10.0.0.7"], target_address="10.0.0.7").allowed
+    assert not p.check_exec(["echo", "10.0.0.7", "8.8.8.8"], target_address="10.0.0.7").allowed
+    assert not p.check_exec(["echo", "http://evil.example.com/x"], target_address=None).allowed
+    assert not p.check_exec(["curl", "10.0.0.7"], target_address=None).allowed
+    assert not p.check_exec(["echo", "--delete"], target_address=None).allowed
+    assert p.check_exec(["true"], target_address=None).needs_approval
 
 
 def test_artifacts_dedup_and_evidence(tmp_path):

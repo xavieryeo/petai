@@ -20,7 +20,7 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 | Resource governor | `petai/governor.py` | Run-local global / per-provider / per-target slots and individually tracked grants |
 | Provider state | `petai/provider_state.py` | Durable pause/resume state, quota vs throttle handling; independent of scheduler counters |
 | Model router | `petai/router.py` | One shared model and reasoning effort for every LLM workload |
-| Policy engine | `petai/policy.py` | Scope (IP/CIDR/hostname globs), tool allowlist, denied args, time window, human approval gates |
+| Policy engine | `petai/policy.py` | Scope (IP/CIDR/hostname globs), tool allowlist, denied args, human approval gates |
 | Executor | `petai/executor.py`, `petai/authorization.py` | Revalidate authorized requests at execution, own child processes, deadlines, process-group kill, output → immutable artifacts |
 | Artifact engine | `petai/artifacts.py` | Content-addressed blobs (sha256), typed nodes and edges, recursive lineage |
 | Knowledge engine | `petai/knowledge.py` | Versioned observations, evidence by line/byte range with excerpt hashes, verification |
@@ -35,7 +35,7 @@ Storage: `state.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutabl
 
 Application code reaches the database through SQLAlchemy models (`petai/orm.py`). Every access runs in an explicit transaction: `with db:` for writes (`BEGIN IMMEDIATE`, nestable) and `with db.read():` for reads. The session never starts one by itself, so a query outside both fails instead of holding a lock or losing a write. Each transaction ends with the session cleared, so a long-running scheduler always reads current rows, including changes made by the CLI. Services return plain dicts with JSON columns decoded; those are copies, so callers can change them and pass them back. The raw `db.execute`, `db.one` and `db.all` helpers remain for tests and diagnostics, and a test keeps them out of application code.
 
-Alembic owns the schema (`petai/migrations/versions/`). `petai init` applies migrations in-process under the workspace lock; there is no `alembic.ini`. To add a migration, write a revision in `petai/migrations/versions/` with `down_revision` set to the current head and update the models; `tests/test_orm.py` fails if the models and the migrated schema differ. Revision `0001` is the pre-Alembic schema v3 verbatim. Workspaces from earlier releases are upgraded to v3 if needed, stamped at `0001`, then migrated forward; their history is preserved. Revision `0002` records schema version 4 in `meta`, which earlier releases refuse to open or re-initialize.
+Alembic owns the schema (`petai/migrations/versions/`). `petai init` applies migrations in-process under the workspace lock; there is no `alembic.ini`. To add a migration, write a revision in `petai/migrations/versions/` with `down_revision` set to the current head and update the models; `tests/test_orm.py` fails if the models and the migrated schema differ. Revision `0001` is the pre-Alembic schema v3 verbatim. Workspaces from earlier releases are upgraded to v3 if needed, stamped at `0001`, then migrated forward; their history is preserved. Revision `0002` records schema version 4 in `meta`, which earlier releases refuse to open or re-initialize. Revision `0003` removes the scope time window (`not_before`/`not_after`); each engagement that had a window set gets an `engagement.scope_updated` journal event showing it was removed.
 
 ### Workspace and run lifecycle
 
@@ -79,7 +79,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run 
 uv sync --locked
 export PETAI_HOME=./engagement
 uv run petai init                            # writes petai.toml with concurrency defaults
-uv run petai engagement create --name lab --scope examples/scope.json
+uv run petai engagement create --file examples/engagement.toml
 uv run petai target add 10.10.10.5
 uv run petai task add --type recon.port_scan --target TGT-0001 --objective "Enumerate services"
 uv run petai task add --type report.draft --depends TASK-0001 --objective "Report"
@@ -94,6 +94,8 @@ uv run petai lineage OBS-0003     # provenance back to raw output, execution and
 uv run petai metrics             # queue waits, fairness, tokens, retries, denials
 uv run petai export              # Obsidian-compatible notes
 ```
+
+Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds an engagement's name and rules of engagement (see [`examples/engagement.toml`](examples/engagement.toml)). `petai engagement update --file FILE` makes an engagement match its edited file and journals what changed; `petai engagement show` prints the stored engagement. The workspace database stays the source of truth. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
 
 Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.investigate` (a loop of model reasoning, a policy-checked command and evidence-cited observations), `review.finding`, `report.draft`.
 

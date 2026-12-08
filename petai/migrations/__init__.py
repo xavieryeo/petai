@@ -55,7 +55,10 @@ def check_current(db: Database) -> None:
     if version is not None and version > SCHEMA_VERSION:
         message = f"unsupported workspace schema {version}; this application supports {SCHEMA_VERSION}"
         raise SchemaError(message)
-    message = f"workspace schema {version}; expected {SCHEMA_VERSION}. Run `petai init` to migrate."
+    if version == SCHEMA_VERSION:
+        message = f"workspace schema revision {revision}; expected {head_revision()}. Run `petai init` to migrate."
+    else:
+        message = f"workspace schema {version}; expected {SCHEMA_VERSION}. Run `petai init` to migrate."
     raise SchemaError(message)
 
 
