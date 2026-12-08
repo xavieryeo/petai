@@ -12,7 +12,7 @@ boundary: protect the workspace from unauthorised writes and replacement.
 
 import fcntl
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,7 +53,7 @@ class WorkspaceLease:
 
 
 @contextmanager
-def workspace_lock(home: Path) -> Iterator[WorkspaceLease]:
+def workspace_lock(home: Path) -> Generator[WorkspaceLease]:
     path = Path(home).resolve(strict=True)
     # Raises NotADirectoryError for a file. Never inherited by executed tools.
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)

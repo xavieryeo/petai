@@ -1,6 +1,6 @@
 """Own adapter activation and cleanup for one run, independently of routing."""
 
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from .base import Provider
@@ -22,7 +22,7 @@ class ProviderRegistry:
         return self._providers[name]
 
     @asynccontextmanager
-    async def session(self) -> AsyncIterator[None]:
+    async def session(self) -> AsyncGenerator[None]:
         async with AsyncExitStack() as stack:
             registered: set[int] = set()
             try:

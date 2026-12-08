@@ -73,11 +73,16 @@ def test_every_access_needs_a_transaction(tmp_path):
 def test_writes_nest_and_roll_back_as_one(tmp_path):
     db = Database(tmp_path / "petai.db")
     db.migrate()
-    with pytest.raises(ValueError, match="boom"), db:
-        _engagement(db)
+
+    def write_then_fail() -> None:
         with db:
-            db.event("nested")
-        raise ValueError("boom")
+            _engagement(db)
+            with db:
+                db.event("nested")
+            raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        write_then_fail()
     with db.read() as s:
         assert s.get(Engagement, "ENG-0001") is None
     assert db.one("SELECT COUNT(*) n FROM events")["n"] == 0

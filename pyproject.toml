@@ -41,7 +41,11 @@ extend-select = [
     "I", "UP", "B", "SIM", "C4", "RET", "PIE", "PTH", "DTZ", "G",
     "A", "ARG", "T20", "ERA", "BLE", "S", "PGH", "RUF", "TRY", "FIX",
     "PLC0415", "C901", "E501",
+    "UP052",  # @contextmanager functions return Generator, not Iterator (preview rule)
 ]
+# Preview rules only when listed above by exact code; other rules keep stable behaviour.
+preview = true
+explicit-preview-rules = true
 
 [tool.ruff.lint.isort]
 known-first-party = ["petai"]

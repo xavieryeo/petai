@@ -109,7 +109,7 @@ def test_fake_configuration_is_resolved_before_composition(tmp_path):
         assert ws.config.model_dump() == original == Config().model_dump()
         assert scheduler.router.candidates()[0].model == "fake"
         assert scheduler.governor.providers["fake"].model == "fake"
-        assert scheduler.governor.provider_petai.db is ws.db
+        assert scheduler.governor.provider_state.db is ws.db
         assert scheduler.jobs.tasks is scheduler.tasks
         assert scheduler.jobs.authorization.tasks is scheduler.tasks
         assert scheduler.tasks.db is ws.db

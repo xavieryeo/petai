@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -108,7 +108,7 @@ class Database:
                 self.session.expunge_all()
 
     @contextmanager
-    def read(self) -> Iterator[Session]:
+    def read(self) -> Generator[Session]:
         """A consistent snapshot for reads; inside a transaction, joins it."""
         if self.session.in_transaction():
             yield self.session
