@@ -18,7 +18,9 @@ def test_v1_workspace_preserves_history_and_resumes_reasoning(tmp_path):
     rt.tasks.transition(
         pending, TaskState.READY, pending_job=ReasonJob(instruction="Continue").model_dump() | {"tier": "advanced"}
     )
-    # Restore the required columns and stored routing metadata from schema v1.
+    # Restore the required columns and stored routing metadata from schema v1,
+    # which predates Alembic.
+    rt.db.execute("DROP TABLE alembic_version")
     rt.db.execute("ALTER TABLE tasks ADD COLUMN model_profile TEXT NOT NULL DEFAULT '{}'")
     rt.db.execute("ALTER TABLE invocations ADD COLUMN tier TEXT NOT NULL DEFAULT 'standard'")
     rt.db.execute("ALTER TABLE provider_state ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0")
@@ -44,7 +46,7 @@ def test_v1_workspace_preserves_history_and_resumes_reasoning(tmp_path):
     assert rt.tasks.get(pending)["checkpoint"] == {"progress": "preserved"}
     assert "tier" not in rt.tasks.get(pending)["pending_job"]
     # Reopening must be idempotent, and new invocations must fit the migrated schema.
-    rt.db.init_schema()
+    rt.db.migrate()
     run(rt)
     assert rt.tasks.get(pending)["state"] == "completed"
     assert rt.db.one("SELECT COUNT(*) n FROM invocations")["n"] == 2
@@ -54,6 +56,8 @@ def test_v1_workspace_preserves_history_and_resumes_reasoning(tmp_path):
 
 def test_v2_workspace_clears_circuit_pause_and_preserves_other_pauses(tmp_path):
     rt, fake = make_case(tmp_path)
+    # Schema v2 predates Alembic.
+    rt.db.execute("DROP TABLE alembic_version")
     rt.db.execute("ALTER TABLE provider_state ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0")
     rt.db.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
     rt.provider_state.pause_provider("fake", 120, "circuit open after 3 consecutive failures")
@@ -83,7 +87,7 @@ def test_v2_workspace_clears_circuit_pause_and_preserves_other_pauses(tmp_path):
         assert dict(rt.db.one("SELECT * FROM provider_state WHERE provider=?", (provider,))) == expected
         assert rt.provider_state.provider_paused(provider) == (True, reasons[provider])
     assert [dict(row) for row in rt.db.all("SELECT * FROM events ORDER BY seq")] == history
-    rt.db.init_schema()
+    rt.db.migrate()
     rt.provider_state.resume_provider("auth")
     assert not rt.provider_state.provider_paused("auth")[0]
     assert rt.db.one("PRAGMA integrity_check")[0] == "ok"

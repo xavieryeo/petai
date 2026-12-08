@@ -9,21 +9,13 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from .db import Database, dumps, loads
-from .models import TERMINAL, TRANSITIONS, TaskSpec, TaskState, Usage
-from .policy import PolicyEngine, Scope
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.sqlite import insert
 
-JSON_FIELDS = (
-    "ancestor_ids",
-    "dependencies",
-    "budget",
-    "usage",
-    "params",
-    "context_refs",
-    "checkpoint",
-    "pending_job",
-    "result",
-)
+from .db import Database
+from .models import TERMINAL, TRANSITIONS, TaskSpec, TaskState, Usage
+from .orm import Edge, Engagement, Node, Target, Task
+from .policy import PolicyEngine, Scope
 
 
 class InvalidTransition(Exception):
@@ -36,22 +28,24 @@ class TaskRegistry:
 
     def create(self, engagement_id: str, spec: TaskSpec, *, parent_id: str | None = None) -> str:
         with self.db:
+            s = self.db.session
             parent, target_id = self._validate_submission(engagement_id, spec, parent_id)
             if spec.idempotency_key:
-                row = self.db.one(
-                    "SELECT id FROM tasks WHERE engagement_id=? AND idempotency_key=?",
-                    (engagement_id, spec.idempotency_key),
+                existing = s.scalar(
+                    select(Task.id).where(
+                        Task.engagement_id == engagement_id, Task.idempotency_key == spec.idempotency_key
+                    )
                 )
-                if row:
+                if existing:
                     self.db.event(
                         "task.duplicate",
-                        {"existing": row["id"], "key": spec.idempotency_key},
-                        task_id=row["id"],
+                        {"existing": existing, "key": spec.idempotency_key},
+                        task_id=existing,
                         engagement_id=engagement_id,
                     )
-                    return row["id"]
+                    return existing
             for dep in spec.dependencies:
-                if not self.db.one("SELECT 1 FROM tasks WHERE id=? AND engagement_id=?", (dep, engagement_id)):
+                if s.scalar(select(Task.id).where(Task.id == dep, Task.engagement_id == engagement_id)) is None:
                     raise ValueError(f"unknown dependency {dep}")
             if parent_id:
                 ancestors = parent["ancestor_ids"] + [parent_id]
@@ -61,43 +55,39 @@ class TaskRegistry:
                 ancestors, root_id, depth, target_id = [], None, 0, spec.target_id
             task_id = self.db.next_id("TASK")
             now = time.time()
-            deadline = now + spec.budget.deadline_s if spec.budget.deadline_s else None
-            self.db.execute(
-                "INSERT INTO tasks(id, engagement_id, target_id, parent_id, root_id, depth, ancestor_ids,"
-                " type, objective, state, priority, dependencies, budget, usage, params,"
-                " context_refs, checkpoint, pending_job, idempotency_key, deadline_at, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    task_id,
-                    engagement_id,
-                    target_id,
-                    parent_id,
-                    root_id or task_id,
-                    depth,
-                    dumps(ancestors),
-                    spec.type,
-                    spec.objective,
-                    TaskState.PENDING,
-                    spec.priority,
-                    dumps(spec.dependencies),
-                    spec.budget.model_dump_json(),
-                    Usage().model_dump_json(),
-                    dumps(spec.params),
-                    dumps(spec.context_refs),
-                    dumps({}),
-                    dumps({"kind": "step"}),
-                    spec.idempotency_key,
-                    deadline,
-                    now,
-                    now,
-                ),
+            s.add(
+                Task(
+                    id=task_id,
+                    engagement_id=engagement_id,
+                    target_id=target_id,
+                    parent_id=parent_id,
+                    root_id=root_id or task_id,
+                    depth=depth,
+                    ancestor_ids=ancestors,
+                    type=spec.type,
+                    objective=spec.objective,
+                    state=TaskState.PENDING.value,
+                    priority=spec.priority,
+                    dependencies=spec.dependencies,
+                    budget=spec.budget.model_dump(),
+                    usage=Usage().model_dump(),
+                    params=spec.params,
+                    context_refs=spec.context_refs,
+                    checkpoint={},
+                    pending_job={"kind": "step"},
+                    idempotency_key=spec.idempotency_key,
+                    deadline_at=now + spec.budget.deadline_s if spec.budget.deadline_s else None,
+                    created_at=now,
+                    updated_at=now,
+                )
             )
-            self.db.execute(
-                "INSERT INTO nodes(id, type, engagement_id, metadata, created_at) VALUES (?,?,?,?,?)",
-                (task_id, "task", engagement_id, dumps({"type": spec.type}), now),
-            )
+            s.add(Node(id=task_id, type="task", engagement_id=engagement_id, meta={"type": spec.type}, created_at=now))
             if parent_id:
-                self.db.execute("INSERT OR IGNORE INTO edges VALUES (?,?,?,?)", (parent_id, task_id, "spawned", now))
+                s.execute(
+                    insert(Edge)
+                    .values(source_id=parent_id, destination_id=task_id, relationship="spawned", created_at=now)
+                    .on_conflict_do_nothing()
+                )
             self.db.event(
                 "task.created",
                 {
@@ -114,44 +104,43 @@ class TaskRegistry:
 
     def _validate_submission(self, engagement_id: str, spec: TaskSpec, parent_id: str | None):
         # Validate the trusted submission boundary, including handler children.
+        s = self.db.session
         parent = self.get(parent_id) if parent_id else None
         if parent and parent["engagement_id"] != engagement_id:
             message = "parent belongs to another engagement"
             raise ValueError(message)
         target_id = spec.target_id or (parent["target_id"] if parent else None)
-        scope_row = self.db.one("SELECT scope_json FROM engagements WHERE id=?", (engagement_id,))
-        if scope_row is None:
+        engagement = s.get(Engagement, engagement_id)
+        if engagement is None:
             raise KeyError(engagement_id)
         if target_id:
-            target = self.db.one(
-                "SELECT address FROM targets WHERE id=? AND engagement_id=?", (target_id, engagement_id)
-            )
-            if target is None or not PolicyEngine(Scope.model_validate_json(scope_row["scope_json"])).host_in_scope(
-                target["address"]
+            target = s.scalar(select(Target).where(Target.id == target_id, Target.engagement_id == engagement_id))
+            if target is None or not PolicyEngine(Scope.model_validate_json(engagement.scope_json)).host_in_scope(
+                target.address
             ):
                 message = "target is missing, outside scope, or belongs to another engagement"
                 raise ValueError(message)
         for ref in spec.context_refs:
-            if not self.db.one("SELECT 1 FROM nodes WHERE id=? AND engagement_id=?", (ref, engagement_id)):
+            if s.scalar(select(Node.id).where(Node.id == ref, Node.engagement_id == engagement_id)) is None:
                 message = f"context reference {ref} is missing or belongs to another engagement"
                 raise ValueError(message)
         return parent, target_id
 
     def get(self, task_id: str) -> dict[str, Any]:
-        row = self.db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
-        if row is None:
-            raise KeyError(task_id)
-        return _decode(row)
+        with self.db.read() as s:
+            task = s.get(Task, task_id)
+            if task is None:
+                raise KeyError(task_id)
+            return task.to_dict()
 
     def list(self, *, states: list[str] | None = None, engagement_id: str | None = None) -> list[dict[str, Any]]:
-        q, args = "SELECT * FROM tasks WHERE 1=1", []
+        stmt = select(Task)
         if states:
-            q += f" AND state IN ({','.join('?' * len(states))})"
-            args += states
+            stmt = stmt.where(Task.state.in_(states))
         if engagement_id:
-            q += " AND engagement_id=?"
-            args.append(engagement_id)
-        return [_decode(r) for r in self.db.all(q + " ORDER BY created_at", tuple(args))]
+            stmt = stmt.where(Task.engagement_id == engagement_id)
+        with self.db.read() as s:
+            return [t.to_dict() for t in s.scalars(stmt.order_by(Task.created_at))]
 
     def claim_ready(
         self,
@@ -165,16 +154,13 @@ class TaskRegistry:
         """Claim an unchanged READY task and journal the transition atomically."""
         with self.db:
             # BEGIN IMMEDIATE excludes competing writers until the claim commits.
-            row = self.db.one(
-                "SELECT state, updated_at, cancel_requested, deadline_at FROM tasks WHERE id=?",
-                (task_id,),
-            )
+            task = self.db.session.get(Task, task_id)
             if (
-                row is None
-                or row["state"] != TaskState.READY
-                or row["updated_at"] != expected_updated_at
-                or row["cancel_requested"]
-                or (row["deadline_at"] is not None and time.time() > row["deadline_at"])
+                task is None
+                or task.state != TaskState.READY
+                or task.updated_at != expected_updated_at
+                or task.cancel_requested
+                or (task.deadline_at is not None and time.time() > task.deadline_at)
             ):
                 return False
             self.transition(
@@ -188,8 +174,8 @@ class TaskRegistry:
 
     def transition(self, task_id: str, new: TaskState, *, reason: str = "", **fields: Any) -> None:
         with self.db:
-            row = self.db.one("SELECT state, engagement_id FROM tasks WHERE id=?", (task_id,))
-            old = TaskState(row["state"])
+            task = self._task(task_id)
+            old = TaskState(task.state)
             if new != old and new not in TRANSITIONS.get(old, set()):
                 raise InvalidTransition(f"{task_id}: {old} -> {new}")
             now = time.time()
@@ -199,50 +185,60 @@ class TaskRegistry:
             if new in TERMINAL or new in (TaskState.READY, TaskState.WAITING):
                 sets.setdefault("lease_owner", None)
                 sets.setdefault("lease_expires_at", None)
-            cols = ", ".join(f"{k}=?" for k in sets)
-            vals = [dumps(v) if k in JSON_FIELDS and v is not None else v for k, v in sets.items()]
-            self.db.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*vals, task_id))
+            _assign(task, sets)
             self.db.event(
                 "task.state",
                 {"from": old.value, "to": new.value, "reason": reason},
                 task_id=task_id,
-                engagement_id=row["engagement_id"],
+                engagement_id=task.engagement_id,
             )
 
     def update(self, task_id: str, **fields: Any) -> None:
-        sets = {**fields, "updated_at": time.time()}
-        cols = ", ".join(f"{k}=?" for k in sets)
-        vals = [dumps(v) if k in JSON_FIELDS and v is not None else v for k, v in sets.items()]
-        self.db.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*vals, task_id))
+        with self.db:
+            _assign(self._task(task_id), {**fields, "updated_at": time.time()})
+
+    def expire_leases(self, owner: str, *, at: float) -> None:
+        """Expire every RUNNING lease held by ``owner``."""
+        with self.db:
+            self.db.session.execute(
+                update(Task)
+                .where(Task.state == TaskState.RUNNING.value, Task.lease_owner == owner)
+                .values(lease_expires_at=at)
+            )
 
     def children(self, task_id: str) -> list[dict[str, Any]]:
-        return [_decode(r) for r in self.db.all("SELECT * FROM tasks WHERE parent_id=?", (task_id,))]
+        with self.db.read() as s:
+            return [t.to_dict() for t in s.scalars(select(Task).where(Task.parent_id == task_id))]
 
     def descendants(self, task_id: str) -> list[str]:
-        # Materialised path makes this a single indexed-free scan; fine at MVP scale.
-        return [
-            r["id"]
-            for r in self.db.all(
-                "SELECT id FROM tasks WHERE EXISTS (SELECT 1 FROM json_each(tasks.ancestor_ids) WHERE value=?)",
-                (task_id,),
-            )
-        ]
+        # The materialised path makes this a single scan; fine at MVP scale.
+        with self.db.read() as s:
+            return list(s.scalars(select(Task.id).where(_has_ancestor(task_id))))
 
     def request_cancel(self, task_id: str, *, cascade: bool = True) -> list[str]:
         ids = [task_id] + (self.descendants(task_id) if cascade else [])
         with self.db:
-            for tid in ids:
-                self.db.execute(
-                    "UPDATE tasks SET cancel_requested=1 WHERE id=? AND state NOT IN"
-                    f" ({','.join('?' * len(TERMINAL))})",
-                    (tid, *TERMINAL),
-                )
+            self.db.session.execute(
+                update(Task)
+                .where(Task.id.in_(ids), Task.state.not_in([state.value for state in TERMINAL]))
+                .values(cancel_requested=1)
+            )
             self.db.event("task.cancel_requested", {"ids": ids}, task_id=task_id)
         return ids
 
+    def _task(self, task_id: str) -> Task:
+        task = self.db.session.get(Task, task_id)
+        if task is None:
+            raise KeyError(task_id)
+        return task
 
-def _decode(row) -> dict[str, Any]:
-    d = dict(row)
-    for f in JSON_FIELDS:
-        d[f] = loads(d[f])
-    return d
+
+def _assign(task: Task, values: dict[str, Any]) -> None:
+    for column, value in values.items():
+        setattr(task, Task.column_attribute(column), value.value if isinstance(value, TaskState) else value)
+
+
+def _has_ancestor(task_id: str):
+    """``task_id`` appears in the task's materialised ancestor path."""
+    each = func.json_each(Task.ancestor_ids).table_valued("value")
+    return select(each.c.value).where(each.c.value == task_id).exists()

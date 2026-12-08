@@ -12,7 +12,8 @@ from dataclasses import dataclass
 
 from .artifacts import ArtifactStore
 from .authorization import AuthorizedExecution, ExecutionAuthorization
-from .db import Database, dumps
+from .db import Database
+from .orm import Execution
 
 
 @dataclass
@@ -38,10 +39,18 @@ class Executor:
     ) -> str:
         with self.db:
             ex_id = self.db.next_id("EXEC")
-            self.db.execute(
-                "INSERT INTO executions(id, task_id, engagement_id, target_id, argv, purpose, status,"
-                " error, created_at) VALUES (?,?,?,?,?,?,'denied',?,?)",
-                (ex_id, task_id, engagement_id, target_id, dumps(argv), purpose, reason, time.time()),
+            self.db.session.add(
+                Execution(
+                    id=ex_id,
+                    task_id=task_id,
+                    engagement_id=engagement_id,
+                    target_id=target_id,
+                    argv=argv,
+                    purpose=purpose,
+                    status="denied",
+                    error=reason,
+                    created_at=time.time(),
+                )
             )
             self.db.event(
                 "policy.denied",
@@ -59,10 +68,17 @@ class Executor:
         with self.db:
             self.authorization.consume(request)
             ex_id = self.db.next_id("EXEC")
-            self.db.execute(
-                "INSERT INTO executions(id, task_id, engagement_id, target_id, argv, purpose, status,"
-                " created_at) VALUES (?,?,?,?,?,?,'requested',?)",
-                (ex_id, task_id, engagement_id, target_id, dumps(argv), purpose, time.time()),
+            self.db.session.add(
+                Execution(
+                    id=ex_id,
+                    task_id=task_id,
+                    engagement_id=engagement_id,
+                    target_id=target_id,
+                    argv=argv,
+                    purpose=purpose,
+                    status="requested",
+                    created_at=time.time(),
+                )
             )
             self.artifacts.add_node(ex_id, "execution", engagement_id, {"argv": argv, "purpose": purpose})
             self.artifacts.link(task_id, ex_id, "performed")
@@ -88,9 +104,7 @@ class Executor:
                 raise
             self._processes[proc.pid] = proc
             with self.db:
-                self.db.execute(
-                    "UPDATE executions SET status='running', pid=?, started_at=? WHERE id=?", (proc.pid, start, ex_id)
-                )
+                self._set(ex_id, status="running", pid=proc.pid, started_at=start)
                 self.db.event(
                     "exec.started",
                     {"execution": ex_id, "pid": proc.pid, "argv": argv},
@@ -111,14 +125,11 @@ class Executor:
                 self._kill(proc)
                 await proc.communicate()
             with self.db:
-                self.db.execute(
-                    "UPDATE executions SET status=?, finished_at=?, error=? WHERE id=?",
-                    (
-                        "killed" if isinstance(exc, asyncio.CancelledError) else "failed",
-                        time.time(),
-                        str(exc) or "cancelled",
-                        ex_id,
-                    ),
+                self._set(
+                    ex_id,
+                    status="killed" if isinstance(exc, asyncio.CancelledError) else "failed",
+                    finished_at=time.time(),
+                    error=str(exc) or "cancelled",
                 )
             raise
         finally:
@@ -148,10 +159,14 @@ class Executor:
             status = "failed"
         dur = int((time.time() - start) * 1000)
         with self.db:
-            self.db.execute(
-                "UPDATE executions SET status=?, exit_code=?, finished_at=?, stdout_artifact=?,"
-                " stderr_artifact=?, error=? WHERE id=?",
-                (status, proc.returncode, time.time(), stdout_art, stderr_art, error, ex_id),
+            self._set(
+                ex_id,
+                status=status,
+                exit_code=proc.returncode,
+                finished_at=time.time(),
+                stdout_artifact=stdout_art,
+                stderr_artifact=stderr_art,
+                error=error,
             )
             self.db.event(
                 "exec.finished",
@@ -162,6 +177,11 @@ class Executor:
         if cancelled:
             raise asyncio.CancelledError
         return ExecResult(ex_id, status, proc.returncode, stdout_art, stderr_art, dur, error)
+
+    def _set(self, execution_id: str, **values: object) -> None:
+        execution = self.db.session.get(Execution, execution_id)
+        for name, value in values.items():
+            setattr(execution, name, value)
 
     async def aclose(self) -> None:
         processes = list(self._processes.values())

@@ -10,8 +10,11 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from sqlalchemy import select, update
+
 from .artifacts import ArtifactStore, EvidenceError, sha256_text
-from .db import Database, dumps, loads
+from .db import Database
+from .orm import Evidence, Observation
 
 STATUSES = {"candidate", "observed", "validated", "rejected", "superseded"}
 
@@ -44,41 +47,44 @@ class KnowledgeBase:
         assert status in STATUSES
         prepared = [self._prepare_evidence(e, engagement_id) for e in (evidence or [])]
         with self.db:
+            s = self.db.session
             version = 1
             if supersedes:
                 old = self.get(supersedes)
                 version = old["version"] + 1
-                self.db.execute("UPDATE observations SET status='superseded' WHERE id=?", (supersedes,))
+                s.execute(update(Observation).where(Observation.id == supersedes).values(status="superseded"))
             obs_id = self.db.next_id("OBS")
-            self.db.execute(
-                "INSERT INTO observations(id, engagement_id, target_id, task_id, kind, statement, data,"
-                " status, confidence, version, supersedes_id, author, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    obs_id,
-                    engagement_id,
-                    target_id,
-                    task_id,
-                    kind,
-                    statement,
-                    dumps(data or {}),
-                    status,
-                    confidence,
-                    version,
-                    supersedes,
-                    author,
-                    time.time(),
-                ),
+            s.add(
+                Observation(
+                    id=obs_id,
+                    engagement_id=engagement_id,
+                    target_id=target_id,
+                    task_id=task_id,
+                    kind=kind,
+                    statement=statement,
+                    data=data or {},
+                    status=status,
+                    confidence=confidence,
+                    version=version,
+                    supersedes_id=supersedes,
+                    author=author,
+                    created_at=time.time(),
+                )
             )
             self.artifacts.add_node(obs_id, "observation", engagement_id, {"kind": kind, "statement": statement[:200]})
             if supersedes:
                 self.artifacts.link(obs_id, supersedes, "supersedes")
             for art_id, selector, excerpt_hash, rel in prepared:
-                ev_id = self.db.next_id("EVD")
-                self.db.execute(
-                    "INSERT INTO evidence(id, observation_id, artifact_id, selector, excerpt_sha256,"
-                    " relationship, created_at) VALUES (?,?,?,?,?,?,?)",
-                    (ev_id, obs_id, art_id, dumps(selector), excerpt_hash, rel, time.time()),
+                s.add(
+                    Evidence(
+                        id=self.db.next_id("EVD"),
+                        observation_id=obs_id,
+                        artifact_id=art_id,
+                        selector=selector,
+                        excerpt_sha256=excerpt_hash,
+                        relationship=rel,
+                        created_at=time.time(),
+                    )
                 )
                 self.artifacts.link(art_id, obs_id, rel)
             self.db.event(
@@ -110,20 +116,23 @@ class KnowledgeBase:
     def set_status(self, obs_id: str, status: str, *, actor: str, reason: str = "") -> None:
         assert status in STATUSES
         with self.db:
-            row = self.db.one("SELECT engagement_id, task_id FROM observations WHERE id=?", (obs_id,))
-            self.db.execute("UPDATE observations SET status=? WHERE id=?", (status, obs_id))
+            observation = self.db.session.get(Observation, obs_id)
+            if observation is None:
+                raise KeyError(obs_id)
+            observation.status = status
             self.db.event(
                 "observation.status",
                 {"id": obs_id, "status": status, "actor": actor, "reason": reason},
-                task_id=row["task_id"],
-                engagement_id=row["engagement_id"],
+                task_id=observation.task_id,
+                engagement_id=observation.engagement_id,
             )
 
     def get(self, obs_id: str) -> dict[str, Any]:
-        row = self.db.one("SELECT * FROM observations WHERE id=?", (obs_id,))
-        if row is None:
-            raise KeyError(obs_id)
-        return _row(row)
+        with self.db.read() as s:
+            observation = s.get(Observation, obs_id)
+            if observation is None:
+                raise KeyError(obs_id)
+            return observation.to_dict()
 
     def query(
         self,
@@ -133,22 +142,21 @@ class KnowledgeBase:
         kind: str | None = None,
         statuses: tuple[str, ...] = ("candidate", "observed", "validated"),
     ) -> list[dict[str, Any]]:
-        q = f"SELECT * FROM observations WHERE engagement_id=? AND status IN ({','.join('?' * len(statuses))})"
-        args: list[Any] = [engagement_id, *statuses]
+        stmt = select(Observation).where(Observation.engagement_id == engagement_id, Observation.status.in_(statuses))
         if target_id:
-            q += " AND target_id=?"
-            args.append(target_id)
+            stmt = stmt.where(Observation.target_id == target_id)
         if kind:
-            q += " AND kind=?"
-            args.append(kind)
-        q += " ORDER BY created_at DESC"
-        return [_row(r) for r in self.db.all(q, tuple(args))]
+            stmt = stmt.where(Observation.kind == kind)
+        with self.db.read() as s:
+            return [o.to_dict() for o in s.scalars(stmt.order_by(Observation.created_at.desc()))]
+
+    def for_task(self, task_id: str) -> list[dict[str, Any]]:
+        with self.db.read() as s:
+            return [o.to_dict() for o in s.scalars(select(Observation).where(Observation.task_id == task_id))]
 
     def evidence_for(self, obs_id: str) -> list[dict[str, Any]]:
-        return [
-            {**dict(r), "selector": loads(r["selector"])}
-            for r in self.db.all("SELECT * FROM evidence WHERE observation_id=?", (obs_id,))
-        ]
+        with self.db.read() as s:
+            return [e.to_dict() for e in s.scalars(select(Evidence).where(Evidence.observation_id == obs_id))]
 
     def verify(self, obs_id: str) -> list[str]:
         """Re-check every evidence excerpt against immutable content. Returns problems."""
@@ -162,9 +170,3 @@ class KnowledgeBase:
             if sha256_text(text) != ev["excerpt_sha256"]:
                 problems.append(f"{ev['id']}: excerpt hash mismatch")
         return problems
-
-
-def _row(row) -> dict[str, Any]:
-    d = dict(row)
-    d["data"] = loads(d["data"], {})
-    return d

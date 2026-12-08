@@ -36,7 +36,7 @@ def initialize_workspace(home: str | Path, config: Config | None = None) -> None
             path.write_text((config or Config()).to_toml())
         db = Database(home / "state.db")
         try:
-            db.init_schema()
+            db.migrate()
             (home / "artifacts" / "sha256").mkdir(parents=True, exist_ok=True)
         finally:
             db.close()

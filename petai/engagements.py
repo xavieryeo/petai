@@ -1,9 +1,13 @@
 """Engagement scope and target operations, independent of execution."""
 
 import time
+from typing import Any
+
+from sqlalchemy import select
 
 from .artifacts import ArtifactStore
 from .db import Database
+from .orm import Engagement, Target
 from .policy import PolicyEngine, Scope
 
 
@@ -14,9 +18,8 @@ class EngagementService:
     def create_engagement(self, name: str, scope: Scope) -> str:
         with self.db:
             eid = self.db.next_id("ENG")
-            self.db.execute(
-                "INSERT INTO engagements(id, name, scope_json, created_at) VALUES (?,?,?,?)",
-                (eid, name, scope.model_dump_json(), time.time()),
+            self.db.session.add(
+                Engagement(id=eid, name=name, scope_json=scope.model_dump_json(), created_at=time.time())
             )
             self.db.event("engagement.created", {"name": name, "scope": scope.model_dump()}, engagement_id=eid)
         return eid
@@ -24,8 +27,9 @@ class EngagementService:
     def update_scope(self, engagement_id: str, scope: Scope) -> Scope:
         """Replace the scope and journal old and new; return the scope that was replaced."""
         with self.db:
-            old = self.scope(engagement_id)  # KeyError for an unknown engagement, before any write
-            self.db.execute("UPDATE engagements SET scope_json=? WHERE id=?", (scope.model_dump_json(), engagement_id))
+            engagement = self._engagement(engagement_id)  # KeyError for an unknown engagement, before any write
+            old = Scope.model_validate_json(engagement.scope_json)
+            engagement.scope_json = scope.model_dump_json()
             self.db.event(
                 "engagement.scope_updated",
                 {"old": old.model_dump(), "new": scope.model_dump()},
@@ -33,22 +37,34 @@ class EngagementService:
             )
         return old
 
+    def exists(self, engagement_id: str) -> bool:
+        with self.db.read() as s:
+            return s.get(Engagement, engagement_id) is not None
+
+    def latest_id(self) -> str | None:
+        with self.db.read() as s:
+            return s.scalar(select(Engagement.id).order_by(Engagement.created_at.desc()).limit(1))
+
+    def list(self) -> list[dict[str, Any]]:
+        with self.db.read() as s:
+            return [
+                {"id": e.id, "name": e.name, "created_at": e.created_at}
+                for e in s.scalars(select(Engagement).order_by(Engagement.created_at))
+            ]
+
     def get(self, engagement_id: str) -> dict:
-        row = self.db.one("SELECT id, name, created_at, scope_json FROM engagements WHERE id=?", (engagement_id,))
-        if row is None:
-            raise KeyError(engagement_id)
+        with self.db.read():
+            engagement = self._engagement(engagement_id)
         return {
-            "id": row["id"],
-            "name": row["name"],
-            "created_at": row["created_at"],
-            "scope": Scope.model_validate_json(row["scope_json"]).model_dump(),
+            "id": engagement.id,
+            "name": engagement.name,
+            "created_at": engagement.created_at,
+            "scope": Scope.model_validate_json(engagement.scope_json).model_dump(),
         }
 
     def scope(self, engagement_id: str) -> Scope:
-        row = self.db.one("SELECT scope_json FROM engagements WHERE id=?", (engagement_id,))
-        if row is None:
-            raise KeyError(engagement_id)
-        return Scope.model_validate_json(row["scope_json"])
+        with self.db.read():
+            return Scope.model_validate_json(self._engagement(engagement_id).scope_json)
 
     def policy(self, engagement_id: str) -> PolicyEngine:
         return PolicyEngine(self.scope(engagement_id))
@@ -61,10 +77,33 @@ class EngagementService:
             raise ValueError(message)
         with self.db:
             tid = self.db.next_id("TGT")
-            self.db.execute(
-                "INSERT INTO targets(id, engagement_id, name, address, weight, created_at) VALUES (?,?,?,?,?,?)",
-                (tid, engagement_id, name or address, address, weight, time.time()),
+            self.db.session.add(
+                Target(
+                    id=tid,
+                    engagement_id=engagement_id,
+                    name=name or address,
+                    address=address,
+                    weight=weight,
+                    created_at=time.time(),
+                )
             )
             artifacts.add_node(tid, "asset", engagement_id, {"address": address})
             self.db.event("target.created", {"address": address, "weight": weight}, engagement_id=engagement_id)
         return tid
+
+    def target(self, target_id: str | None) -> dict[str, Any] | None:
+        if target_id is None:
+            return None
+        with self.db.read() as s:
+            target = s.get(Target, target_id)
+            return target.to_dict() if target else None
+
+    def targets(self, engagement_id: str) -> list[dict[str, Any]]:
+        with self.db.read() as s:
+            return [t.to_dict() for t in s.scalars(select(Target).where(Target.engagement_id == engagement_id))]
+
+    def _engagement(self, engagement_id: str) -> Engagement:
+        engagement = self.db.session.get(Engagement, engagement_id)
+        if engagement is None:
+            raise KeyError(engagement_id)
+        return engagement

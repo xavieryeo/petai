@@ -1,9 +1,13 @@
 """Durable human approval decisions and action matching."""
 
 import time
+from typing import Any
 
-from .db import Database, loads
+from sqlalchemy import func, select
+
+from .db import Database
 from .models import ExecJob
+from .orm import Approval, Event
 
 
 class ApprovalService:
@@ -13,10 +17,16 @@ class ApprovalService:
     def request(self, task: dict, job: ExecJob, reason: str) -> str:
         with self.db:
             approval_id = self.db.next_id("APR")
-            self.db.execute(
-                "INSERT INTO approvals(id, task_id, engagement_id, action, reason, status, created_at)"
-                " VALUES (?,?,?,?,?,'pending',?)",
-                (approval_id, task["id"], task["engagement_id"], job.model_dump_json(), reason, time.time()),
+            self.db.session.add(
+                Approval(
+                    id=approval_id,
+                    task_id=task["id"],
+                    engagement_id=task["engagement_id"],
+                    action=job.model_dump(mode="json"),
+                    reason=reason,
+                    status="pending",
+                    created_at=time.time(),
+                )
             )
             self.db.event(
                 "approval.requested",
@@ -26,36 +36,52 @@ class ApprovalService:
             )
         return approval_id
 
+    def get(self, approval_id: str) -> dict[str, Any] | None:
+        with self.db.read() as s:
+            approval = s.get(Approval, approval_id)
+            return approval.to_dict() if approval else None
+
+    def pending(self) -> list[dict[str, Any]]:
+        with self.db.read() as s:
+            stmt = select(Approval).where(Approval.status == "pending").order_by(Approval.created_at)
+            return [a.to_dict() for a in s.scalars(stmt)]
+
+    def pending_count(self) -> int:
+        with self.db.read() as s:
+            return s.scalar(select(func.count()).select_from(Approval).where(Approval.status == "pending")) or 0
+
     def matches(self, task: dict, job: ExecJob) -> bool:
-        row = self.db.one("SELECT * FROM approvals WHERE id=?", (job.approval_id,))
-        if not row or row["status"] != "approved":
-            return False
-        if row["task_id"] != task["id"] or row["engagement_id"] != task["engagement_id"]:
-            return False
-        if self.db.one(
-            "SELECT 1 FROM events WHERE kind='exec.authorized' AND task_id=? AND json_extract(data, '$.approval_id')=?",
-            (task["id"], job.approval_id),
-        ):
-            return False
-        expected = job.model_dump(exclude={"approval_id"})
-        action = loads(row["action"])
+        with self.db.read() as s:
+            approval = s.get(Approval, job.approval_id)
+            if not approval or approval.status != "approved":
+                return False
+            if approval.task_id != task["id"] or approval.engagement_id != task["engagement_id"]:
+                return False
+            consumed = s.scalar(
+                select(Event.seq).where(
+                    Event.kind == "exec.authorized",
+                    Event.task_id == task["id"],
+                    func.json_extract(Event.data, "$.approval_id") == job.approval_id,
+                )
+            )
+            if consumed is not None:
+                return False
+            action = dict(approval.action)
         action.pop("approval_id", None)
-        return action == expected
+        return action == job.model_dump(exclude={"approval_id"})
 
     def decide_approval(self, approval_id: str, approved: bool, actor: str) -> None:
         with self.db:
-            row = self.db.one("SELECT * FROM approvals WHERE id=?", (approval_id,))
-            if row is None or row["status"] != "pending":
+            approval = self.db.session.get(Approval, approval_id)
+            if approval is None or approval.status != "pending":
                 message = f"{approval_id} is not pending"
                 raise ValueError(message)
-            status = "approved" if approved else "denied"
-            self.db.execute(
-                "UPDATE approvals SET status=?, decided_by=?, decided_at=? WHERE id=?",
-                (status, actor, time.time(), approval_id),
-            )
+            approval.status = "approved" if approved else "denied"
+            approval.decided_by = actor
+            approval.decided_at = time.time()
             self.db.event(
                 "approval.decided",
-                {"id": approval_id, "status": status, "actor": actor},
-                task_id=row["task_id"],
-                engagement_id=row["engagement_id"],
+                {"id": approval_id, "status": approval.status, "actor": actor},
+                task_id=approval.task_id,
+                engagement_id=approval.engagement_id,
             )

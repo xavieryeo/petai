@@ -2,7 +2,11 @@
 
 import time
 
+from sqlalchemy import select, update
+from sqlalchemy.dialects.sqlite import insert
+
 from .db import Database
+from .orm import ProviderState
 
 
 class ProviderStateStore:
@@ -10,22 +14,33 @@ class ProviderStateStore:
         self.db = db
 
     def status(self) -> list[dict]:
-        return [dict(row) for row in self.db.all("SELECT * FROM provider_state")]
+        with self.db.read() as s:
+            return [p.to_dict() for p in s.scalars(select(ProviderState))]
 
     def provider_paused(self, provider: str) -> tuple[bool, str]:
-        row = self.db.one("SELECT paused_until, pause_reason FROM provider_state WHERE provider=?", (provider,))
-        if row and row["paused_until"] and row["paused_until"] > time.time():
-            return True, row["pause_reason"] or ""
+        with self.db.read() as s:
+            state = s.get(ProviderState, provider)
+        if state and state.paused_until and state.paused_until > time.time():
+            return True, state.pause_reason or ""
         return False, ""
+
+    def paused_until(self, provider: str) -> float | None:
+        """When a current pause of ``provider`` ends, or None if it is not paused."""
+        with self.db.read() as s:
+            state = s.get(ProviderState, provider)
+        if state and state.paused_until and state.paused_until > time.time():
+            return state.paused_until
+        return None
 
     def pause_provider(self, provider: str, seconds: float, reason: str) -> None:
         until = time.time() + seconds
         with self.db:
-            self.db.execute(
-                "INSERT INTO provider_state(provider, paused_until, pause_reason) VALUES (?,?,?) "
-                "ON CONFLICT(provider) DO UPDATE SET paused_until=excluded.paused_until,"
-                " pause_reason=excluded.pause_reason",
-                (provider, until, reason),
+            stmt = insert(ProviderState).values(provider=provider, paused_until=until, pause_reason=reason)
+            self.db.session.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[ProviderState.provider],
+                    set_={"paused_until": stmt.excluded.paused_until, "pause_reason": stmt.excluded.pause_reason},
+                )
             )
             self.db.event("provider.paused", {"provider": provider, "until": until, "reason": reason})
 
@@ -43,8 +58,9 @@ class ProviderStateStore:
 
     def resume_provider(self, provider: str) -> None:
         with self.db:
-            self.db.execute(
-                "UPDATE provider_state SET paused_until=NULL, pause_reason=NULL WHERE provider=?",
-                (provider,),
+            self.db.session.execute(
+                update(ProviderState)
+                .where(ProviderState.provider == provider)
+                .values(paused_until=None, pause_reason=None)
             )
             self.db.event("provider.resumed", {"provider": provider})
