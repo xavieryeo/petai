@@ -48,10 +48,11 @@ def cmd_init(args):
     print(f"initialised workspace {home}")
 
 
+# Each command names the actions that write; everything else opens the database
+# read-only, so a new action that writes fails loudly instead of gaining access.
 def cmd_engagement(args):
-    with open_workspace(
-        _home(args), read_only=args.action == "list" or (args.action == "scope" and not args.scope)
-    ) as ws:
+    writes = args.action == "create" or (args.action == "scope" and bool(args.scope))
+    with open_workspace(_home(args), read_only=not writes) as ws:
         engagements = EngagementService(ws.db)
         if args.action == "create":
             scope = Scope.model_validate(json.loads(Path(args.scope).read_text()))
@@ -66,7 +67,7 @@ def cmd_engagement(args):
 
 
 def cmd_target(args):
-    with open_workspace(_home(args), read_only=args.action == "list") as ws:
+    with open_workspace(_home(args), read_only=args.action != "add") as ws:
         engagements = EngagementService(ws.db)
         eid = _engagement(ws.db, args)
         if args.action == "add":
@@ -80,7 +81,7 @@ def cmd_target(args):
 
 
 def cmd_task(args):
-    with open_workspace(_home(args), read_only=args.action in ("list", "show")) as ws:
+    with open_workspace(_home(args), read_only=args.action not in {"add", "cancel"}) as ws:
         tasks = TaskRegistry(ws.db)
         eid = _engagement(ws.db, args)
         if args.action == "add":
@@ -123,7 +124,7 @@ def cmd_run(args):
 
 
 def cmd_approvals(args):
-    with open_workspace(_home(args), read_only=args.action == "list") as ws:
+    with open_workspace(_home(args), read_only=args.action not in {"approve", "deny"}) as ws:
         approvals = ApprovalService(ws.db)
         if args.action == "list":
             _print(
@@ -140,7 +141,7 @@ def cmd_approvals(args):
 
 
 def cmd_obs(args):
-    with open_workspace(_home(args), read_only=args.action in ("list", "show")) as ws:
+    with open_workspace(_home(args), read_only=args.action not in {"review", "validate", "reject"}) as ws:
         artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
         knowledge = KnowledgeBase(ws.db, artifacts)
         eid = _engagement(ws.db, args)
@@ -217,14 +218,14 @@ def cmd_export(args):
 
 
 def cmd_provider(args):
-    with open_workspace(_home(args), read_only=args.action == "status") as ws:
+    with open_workspace(_home(args), read_only=args.action != "resume") as ws:
         state = ProviderStateStore(ws.db)
         if args.action == "resume":
             state.resume_provider(args.name)
         _print(state.status())
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="petai")
     p.add_argument("--home", help="workspace directory (default $PETAI_HOME or ./engagement)")
     p.add_argument("-e", "--engagement")
@@ -303,7 +304,11 @@ def main(argv: list[str] | None = None) -> None:
     pv.add_argument("action", choices=["status", "resume"])
     pv.add_argument("name", nargs="?")
     pv.set_defaults(fn=cmd_provider)
+    return p
 
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_parser()
     args = p.parse_args(argv)
     try:
         args.fn(args)
