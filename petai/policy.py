@@ -12,11 +12,14 @@ import re
 import shutil
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Scope(BaseModel):
     """Rules of engagement for one engagement."""
+
+    # A misspelt key must fail: a silently ignored "exlude" would put a host in scope.
+    model_config = ConfigDict(extra="forbid")
 
     # Hosts in scope: IPs, CIDRs or hostname globs (e.g. "*.lab.example").
     include: list[str] = Field(default_factory=list)
@@ -27,9 +30,6 @@ class Scope(BaseModel):
     approval_required: list[str] = Field(default_factory=list)
     # Argument substrings that are always refused (e.g. destructive flags).
     denied_args: list[str] = Field(default_factory=list)
-    # Optional authorised window (unix timestamps).
-    not_before: float | None = None
-    not_after: float | None = None
 
 
 class Decision(BaseModel):
@@ -91,12 +91,10 @@ class PolicyEngine:
         return hosts
 
     # -- actions ----------------------------------------------------------
-    def check_exec(self, argv: list[str], *, target_address: str | None, now: float) -> Decision:
+    def check_exec(self, argv: list[str], *, target_address: str | None) -> Decision:
         s = self.scope
         if not argv:
             return Decision(allowed=False, reason="empty argv")
-        if s.not_before and now < s.not_before or s.not_after and now > s.not_after:
-            return Decision(allowed=False, reason="outside authorised time window")
         tool = argv[0].rsplit("/", 1)[-1]
         if tool not in s.allowed_tools:
             return Decision(allowed=False, reason=f"tool {tool!r} not in allowed_tools")

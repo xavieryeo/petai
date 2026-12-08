@@ -1,14 +1,52 @@
 """Engagement scope and target operations, independent of execution."""
 
 import time
+import tomllib
+from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 
 from .artifacts import ArtifactStore
 from .db import Database
 from .orm import Engagement, Target
 from .policy import PolicyEngine, Scope
+
+
+class EngagementFile(BaseModel):
+    """An engagement as people write it: a TOML file with a name and a [scope] table.
+
+    The database stays the source of truth and the journal records every change; the
+    file is only how a person describes the engagement to create or update it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    scope: Scope
+
+
+class EngagementFileError(ValueError):
+    """An engagement file that cannot be read or is not a valid engagement."""
+
+
+def load_engagement_file(path: str | Path) -> EngagementFile:
+    path = Path(path)
+    if path.suffix.lower() == ".json":
+        message = f"{path}: engagement files are TOML now; see examples/engagement.toml"
+        raise EngagementFileError(message)
+    try:
+        return EngagementFile.model_validate(tomllib.loads(path.read_text()))
+    except OSError as exc:
+        message = f"cannot read engagement file {path}: {exc.strerror or exc}"
+        raise EngagementFileError(message) from exc
+    except tomllib.TOMLDecodeError as exc:
+        message = f"engagement file {path} is not valid TOML: {exc}"
+        raise EngagementFileError(message) from exc
+    except ValidationError as exc:
+        message = f"engagement file {path} is not a valid engagement:\n{exc}"
+        raise EngagementFileError(message) from exc
 
 
 class EngagementService:
@@ -35,6 +73,18 @@ class EngagementService:
                 {"old": old.model_dump(), "new": scope.model_dump()},
                 engagement_id=engagement_id,
             )
+        return old
+
+    def update(self, engagement_id: str, *, name: str, scope: Scope) -> dict[str, Any]:
+        """Make the engagement match a name and scope; journal what changed; return the old values."""
+        with self.db:
+            engagement = self._engagement(engagement_id)  # KeyError for an unknown engagement, before any write
+            old = {"name": engagement.name, "scope": Scope.model_validate_json(engagement.scope_json).model_dump()}
+            if scope.model_dump() != old["scope"]:
+                self.update_scope(engagement_id, scope)
+            if name != old["name"]:
+                engagement.name = name
+                self.db.event("engagement.renamed", {"old": old["name"], "new": name}, engagement_id=engagement_id)
         return old
 
     def exists(self, engagement_id: str) -> bool:
