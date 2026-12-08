@@ -31,7 +31,7 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 
 `Workspace` has only `home`, `config`, and `db`. The former `Runtime` API and `StepContext.rt` have been removed. Components receive explicit dependencies; no component looks up services through the workspace. These Python boundaries prevent accidental access, but do not sandbox hostile handlers or subprocesses.
 
-Storage: `state.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutable blobs), `exports/` (generated Markdown).
+Storage: `petai.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutable blobs), `exports/` (generated Markdown).
 
 Application code reaches the database through SQLAlchemy models (`petai/orm.py`). Every access runs in an explicit transaction: `with db:` for writes (`BEGIN IMMEDIATE`, nestable) and `with db.read():` for reads. The session never starts one by itself, so a query outside both fails instead of holding a lock or losing a write. Each transaction ends with the session cleared, so a long-running scheduler always reads current rows, including changes made by the CLI. Services return plain dicts with JSON columns decoded; those are copies, so callers can change them and pass them back. The raw `db.execute`, `db.one` and `db.all` helpers remain for tests and diagnostics, and a test keeps them out of application code.
 

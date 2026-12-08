@@ -68,7 +68,7 @@ class WorkspaceCase:
     instances: ClassVar[list] = []
 
     def __init__(self, home, config=None, providers=None):
-        if not (home / "state.db").exists():
+        if not (home / "petai.db").exists():
             initialize_workspace(home, config)
         self._context = open_workspace(home)
         workspace = self._context.__enter__()

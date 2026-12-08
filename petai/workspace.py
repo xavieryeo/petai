@@ -34,7 +34,7 @@ def initialize_workspace(home: str | Path, config: Config | None = None) -> None
         path = home / "petai.toml"
         if not path.exists():
             path.write_text((config or Config()).to_toml())
-        db = Database(home / "state.db")
+        db = Database(home / "petai.db")
         try:
             db.migrate()
             (home / "artifacts" / "sha256").mkdir(parents=True, exist_ok=True)
@@ -45,10 +45,10 @@ def initialize_workspace(home: str | Path, config: Config | None = None) -> None
 @contextmanager
 def open_workspace(home: str | Path, *, read_only: bool = False) -> Iterator[Workspace]:
     home = Path(home)
-    if not (home / "state.db").is_file():
+    if not (home / "petai.db").is_file():
         message = f"no workspace at {home}; run `petai init` first"
         raise FileNotFoundError(message)
-    db = Database.open_existing(home / "state.db", read_only=read_only)
+    db = Database.open_existing(home / "petai.db", read_only=read_only)
     try:
         yield Workspace(home, db)
     finally:

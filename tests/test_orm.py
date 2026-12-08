@@ -61,7 +61,7 @@ def test_application_code_uses_the_orm_not_raw_sql():
 
 
 def test_every_access_needs_a_transaction(tmp_path):
-    db = Database(tmp_path / "state.db")
+    db = Database(tmp_path / "petai.db")
     db.migrate()
     with pytest.raises(InvalidRequestError, match=r"[Aa]utobegin"):
         db.session.get(Engagement, "ENG-0001")
@@ -71,7 +71,7 @@ def test_every_access_needs_a_transaction(tmp_path):
 
 
 def test_writes_nest_and_roll_back_as_one(tmp_path):
-    db = Database(tmp_path / "state.db")
+    db = Database(tmp_path / "petai.db")
     db.migrate()
     with pytest.raises(ValueError, match="boom"), db:
         _engagement(db)
@@ -85,9 +85,9 @@ def test_writes_nest_and_roll_back_as_one(tmp_path):
 
 
 def test_each_transaction_reads_current_rows_from_other_connections(tmp_path):
-    scheduler = Database(tmp_path / "state.db")
+    scheduler = Database(tmp_path / "petai.db")
     scheduler.migrate()
-    cli = Database.open_existing(tmp_path / "state.db")
+    cli = Database.open_existing(tmp_path / "petai.db")
     _engagement(scheduler)
     with scheduler.read() as s:
         before = s.get(Engagement, "ENG-0001")
@@ -111,7 +111,7 @@ def test_read_only_workspace_reads_but_refuses_writes(tmp_path):
 
 def _pre_alembic_v3(home: Path) -> None:
     home.mkdir()
-    db = Database(home / "state.db")
+    db = Database(home / "petai.db")
     db.execute("BEGIN")
     for statement in _schema_v3().split(";"):
         if statement.strip():
@@ -140,12 +140,12 @@ def test_unknown_alembic_revision_is_refused_unchanged(tmp_path):
     initialize_workspace(tmp_path)
     with open_workspace(tmp_path) as ws:
         ws.db.execute("UPDATE alembic_version SET version_num='9999'")
-    before = (tmp_path / "state.db").read_bytes()
+    before = (tmp_path / "petai.db").read_bytes()
     with pytest.raises(SchemaError, match="newer than this application"):
         initialize_workspace(tmp_path)
     with pytest.raises(SchemaError, match="petai init"), open_workspace(tmp_path, read_only=True):
         pytest.fail("unknown revision opened")
-    assert (tmp_path / "state.db").read_bytes() == before
+    assert (tmp_path / "petai.db").read_bytes() == before
 
 
 def test_hand_edited_schema_version_is_refused(tmp_path):

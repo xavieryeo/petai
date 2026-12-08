@@ -37,20 +37,20 @@ def test_read_only_open_validates_without_migrating_and_closes(tmp_path):
         db.one("SELECT 1")
     with open_workspace(home) as ws:
         ws.db.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
-    before = (home / "state.db").read_bytes()
+    before = (home / "petai.db").read_bytes()
     with pytest.raises(SchemaError, match="petai init"), open_workspace(home, read_only=True):
         pytest.fail("incompatible schema opened")
-    assert (home / "state.db").read_bytes() == before
+    assert (home / "petai.db").read_bytes() == before
 
 
 def test_future_schema_is_not_modified_by_initializer(tmp_path):
     initialize_workspace(tmp_path)
     with open_workspace(tmp_path) as ws:
         ws.db.execute("UPDATE meta SET value='999' WHERE key='schema_version'")
-    before = (tmp_path / "state.db").read_bytes()
+    before = (tmp_path / "petai.db").read_bytes()
     with pytest.raises(SchemaError, match="unsupported"):
         initialize_workspace(tmp_path)
-    assert (tmp_path / "state.db").read_bytes() == before
+    assert (tmp_path / "petai.db").read_bytes() == before
 
 
 def test_commands_only_construct_their_dependencies_and_close_databases(tmp_path, monkeypatch, capsys):
@@ -109,7 +109,7 @@ def test_fake_configuration_is_resolved_before_composition(tmp_path):
         assert ws.config.model_dump() == original == Config().model_dump()
         assert scheduler.router.candidates()[0].model == "fake"
         assert scheduler.governor.providers["fake"].model == "fake"
-        assert scheduler.governor.provider_state.db is ws.db
+        assert scheduler.governor.provider_petai.db is ws.db
         assert scheduler.jobs.tasks is scheduler.tasks
         assert scheduler.jobs.authorization.tasks is scheduler.tasks
         assert scheduler.tasks.db is ws.db
