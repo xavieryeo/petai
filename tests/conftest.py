@@ -3,7 +3,6 @@ from typing import ClassVar
 
 import pytest
 
-from petai.approvals import ApprovalService
 from petai.artifacts import ArtifactStore
 from petai.bootstrap import build_scheduler
 from petai.config import Config, ProviderConfig
@@ -48,7 +47,7 @@ def make_case(tmp_path, responder=None, delay=0.0, slots=2, **concurrency):
 
 
 def scope(**kw):
-    base = dict(include=["10.0.0.0/24", "*.lab.test"], allowed_tools=["echo", "true"])
+    base = dict(include=["10.0.0.0/24", "*.lab.test"])
     base.update(kw)
     return Scope(**base)
 
@@ -79,7 +78,6 @@ class WorkspaceCase:
         self.knowledge = KnowledgeBase(self.db, self.artifacts)
         self.tasks = TaskRegistry(self.db)
         self.engagements = EngagementService(self.db)
-        self.approvals = ApprovalService(self.db)
         self.provider_state = ProviderStateStore(self.db)
         self._scheduler = None
         self._closed = False
@@ -103,9 +101,6 @@ class WorkspaceCase:
 
     def add_target(self, *args, **kw):
         return self.engagements.add_target(*args, artifacts=self.artifacts, **kw)
-
-    def decide_approval(self, *args, **kw):
-        return self.approvals.decide_approval(*args, **kw)
 
     def explain(self, task_id):
         return explain(self.db, task_id)

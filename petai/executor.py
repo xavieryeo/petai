@@ -1,4 +1,4 @@
-"""Executor / process governor: runs approved argv (never a shell) and records
+"""Executor / process governor: runs authorized argv (never a shell) and records
 stdout/stderr as immutable artifacts with execution provenance."""
 
 from __future__ import annotations

@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 
-from .approvals import ApprovalService
 from .artifacts import ArtifactStore
 from .authorization import ExecutionAuthorization
 from .config import Config, ProviderConfig
@@ -60,9 +59,8 @@ def build_scheduler(
     knowledge = KnowledgeBase(db, artifacts)
     tasks = TaskRegistry(db)
     engagements = EngagementService(db)
-    approvals = ApprovalService(db)
     provider_state = ProviderStateStore(db)
-    authorization = ExecutionAuthorization(db, tasks, engagements, approvals)
+    authorization = ExecutionAuthorization(db, tasks, engagements)
     governor = ResourceGovernor(config.concurrency, config.providers, provider_state)
     jobs = JobDispatcher(
         db=db,
@@ -73,7 +71,6 @@ def build_scheduler(
         ),
         executor=Executor(db, artifacts, authorization),
         authorization=authorization,
-        approvals=approvals,
         provider_state=provider_state,
     )
     return Scheduler(

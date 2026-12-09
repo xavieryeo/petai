@@ -13,7 +13,10 @@ from petai.workspace import initialize_workspace, open_workspace
 
 # Every subcommand action, and whether it may write to the database.
 ACCESS = {
+    ("engagement", "template"): "none",
     ("engagement", "create"): "write",
+    ("engagement", "delete"): "write",
+    ("engagement", "restore"): "write",
     ("engagement", "list"): "read",
     ("engagement", "show"): "read",
     ("engagement", "update"): "write",
@@ -23,9 +26,6 @@ ACCESS = {
     ("task", "cancel"): "write",
     ("task", "list"): "read",
     ("task", "show"): "read",
-    ("approvals", "approve"): "write",
-    ("approvals", "deny"): "write",
-    ("approvals", "list"): "read",
     ("obs", "review"): "write",
     ("obs", "validate"): "write",
     ("obs", "reject"): "write",
@@ -39,6 +39,8 @@ ARGV = {
     ("engagement", "create"): ["engagement", "create", "--file", "engagement.toml"],
     ("target", "add"): ["target", "add", "10.0.0.1"],
     ("engagement", "update"): ["engagement", "update", "--file", "engagement.toml"],
+    ("engagement", "delete"): ["-e", "ENG-0001", "engagement", "delete"],
+    ("engagement", "restore"): ["-e", "ENG-0001", "engagement", "restore"],
 }
 
 
@@ -90,7 +92,7 @@ def test_every_cli_action_is_classified():
     assert set(_parser_actions()) == set(ACCESS)
 
 
-@pytest.mark.parametrize(("command", "access"), sorted(ACCESS.items()))
+@pytest.mark.parametrize(("command", "access"), sorted(i for i in ACCESS.items() if i[1] != "none"))
 def test_action_opens_the_database_only_as_writable_as_it_needs(opened, command, access):
     argv = ARGV.get(command, list(command))
     assert opened(argv) is (access == "read")
@@ -121,7 +123,8 @@ def test_engagement_show_and_update_through_the_cli(tmp_path, capsys):
 
     cli.main(["--home", str(home), "-e", eid, "engagement", "show"])
     shown = json.loads(capsys.readouterr().out)
-    assert list(shown) == ["id", "name", "created_at", "scope"]
+    assert list(shown) == ["id", "name", "created_at", "archived_at", "scope"]
+    assert shown["archived_at"] is None
     assert shown["id"] == eid
     assert shown["name"] == "acme"
     assert shown["scope"]["include"] == ["10.0.0.0/24"]
@@ -157,44 +160,43 @@ def test_updating_from_an_unchanged_file_journals_nothing(workspace, tmp_path, c
     assert kinds == ["engagement.created"]
 
 
-def test_create_new_writes_the_template_without_a_workspace(tmp_path, monkeypatch, capsys):
+def test_template_writes_the_template_without_a_workspace(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli, "open_workspace", lambda *_a, **_k: pytest.fail("create new opened a workspace"))
-    cli.main(["--home", str(tmp_path / "no-workspace"), "engagement", "create", "new", "--file", "acme.toml"])
+    monkeypatch.setattr(cli, "open_workspace", lambda *_a, **_k: pytest.fail("template opened a workspace"))
+    cli.main(["--home", str(tmp_path / "no-workspace"), "engagement", "template", "--file", "acme.toml"])
     assert (tmp_path / "acme.toml").read_text() == engagement_template()
     assert "petai engagement create --file acme.toml" in capsys.readouterr().out
     assert not (tmp_path / "no-workspace").exists()
 
 
-def test_create_new_never_overwrites(tmp_path, capsys):
+def test_template_never_overwrites(tmp_path, capsys):
     path = tmp_path / "acme.toml"
     path.write_text("real engagement")
     with pytest.raises(SystemExit) as exit_info:
-        cli.main(["engagement", "create", "new", "--file", str(path)])
+        cli.main(["engagement", "template", "--file", str(path)])
     assert exit_info.value.code == 1
     assert "already exists" in capsys.readouterr().err
     assert path.read_text() == "real engagement"
 
 
-def test_create_new_without_a_file_is_a_usage_error(capsys):
+def test_template_without_a_file_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as exit_info:
-        cli.main(["engagement", "create", "new"])
+        cli.main(["engagement", "template"])
     assert exit_info.value.code == 2
-    assert "engagement create new requires --file FILE" in capsys.readouterr().err
+    assert "engagement template requires --file FILE" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("action", ["list", "show", "update"])
-def test_new_only_goes_with_create(workspace, capsys, action):
+def test_create_new_is_gone(tmp_path):
     with pytest.raises(SystemExit) as exit_info:
-        cli.main(["--home", str(workspace), "engagement", action, "new"])
+        cli.main(["engagement", "create", "new", "--file", str(tmp_path / "acme.toml")])
     assert exit_info.value.code == 2
-    assert "`new` only goes with create" in capsys.readouterr().err
+    assert not (tmp_path / "acme.toml").exists()
 
 
-HINT = "petai engagement create new --file FILE"
+HINT = "petai engagement template --file FILE"
 
 
-def test_create_without_a_file_points_to_create_new(workspace, capsys):
+def test_create_without_a_file_points_to_the_template(workspace, capsys):
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["--home", str(workspace), "engagement", "create"])
     assert exit_info.value.code == 2

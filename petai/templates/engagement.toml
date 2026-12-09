@@ -15,9 +15,3 @@ name = "my-engagement"
 include = ["192.0.2.0/24", "*.example.com"]
 # Hosts never to touch, even inside an included range.
 exclude = ["192.0.2.1"]
-# Programs the executor may run, by name.
-allowed_tools = ["nmap", "curl", "whatweb", "nikto"]
-# Programs that need a human to approve each run (`petai approvals`).
-approval_required = ["nikto"]
-# Arguments that are always refused, matched as substrings.
-denied_args = ["--script=brute", "-sU"]

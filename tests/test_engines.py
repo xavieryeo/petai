@@ -12,7 +12,7 @@ from petai.scheduler import _service_key
 
 
 def test_policy_scope():
-    p = PolicyEngine(scope(exclude=["10.0.0.5"], approval_required=["true"], denied_args=["--delete"]))
+    p = PolicyEngine(scope(exclude=["10.0.0.5"]))
     assert p.host_in_scope("10.0.0.7")
     assert not p.host_in_scope("10.0.0.5")
     assert not p.host_in_scope("10.0.1.1")
@@ -21,9 +21,11 @@ def test_policy_scope():
     assert p.check_exec(["echo", "10.0.0.7"], target_address="10.0.0.7").allowed
     assert not p.check_exec(["echo", "10.0.0.7", "8.8.8.8"], target_address="10.0.0.7").allowed
     assert not p.check_exec(["echo", "http://evil.example.com/x"], target_address=None).allowed
-    assert not p.check_exec(["curl", "10.0.0.7"], target_address=None).allowed
-    assert not p.check_exec(["echo", "--delete"], target_address=None).allowed
-    assert p.check_exec(["true"], target_address=None).needs_approval
+    # Any installed program may run; only the hosts it names are limited.
+    assert p.check_exec(["true"], target_address=None).allowed
+    assert p.check_exec(["echo", "--delete"], target_address=None).allowed
+    assert not p.check_exec(["no-such-program-petai"], target_address=None).allowed
+    assert not p.check_exec(["true"], target_address="10.0.0.5").allowed
 
 
 def test_artifacts_dedup_and_evidence(tmp_path):
@@ -113,7 +115,7 @@ def test_investigate_loop_with_exec_and_evidence(tmp_path):
     assert rt.db.one("SELECT COUNT(*) n FROM invocations")["n"] == 2
 
 
-def test_policy_denial_and_approval_gate(tmp_path):
+def test_policy_denial_is_reported_and_the_next_action_runs(tmp_path):
     steps = []
 
     def responder(req):
@@ -126,21 +128,17 @@ def test_policy_denial_and_approval_gate(tmp_path):
         return {"observations": [], "next_action": {"type": "done"}}
 
     rt, _ = make_case(tmp_path, responder=responder)
-    eid = rt.create_engagement("e", scope(approval_required=["true"]))
+    eid = rt.create_engagement("e", scope())
     t = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="x"))
     run(rt)
-    assert rt.tasks.get(t)["state"] == "waiting"
-    ap = rt.db.one("SELECT id FROM approvals WHERE status='pending'")["id"]
-    assert rt.db.one("SELECT COUNT(*) n FROM executions WHERE status='denied'")["n"] == 1
-    rt.decide_approval(ap, True, actor="tester")
-    run(rt)
     assert rt.tasks.get(t)["state"] == "completed"
+    assert rt.db.one("SELECT COUNT(*) n FROM executions WHERE status='denied'")["n"] == 1
     assert rt.db.one("SELECT status FROM executions WHERE argv='[\"true\"]'")["status"] == "completed"
 
 
 def test_port_scan_spawns_triage(tmp_path, monkeypatch):
     rt, _ = make_case(tmp_path, responder=lambda r: {"observations": [], "next_action": {"type": "done"}})
-    eid = rt.create_engagement("e", scope(allowed_tools=["cat"]))
+    eid = rt.create_engagement("e", scope())
     tgt = rt.add_target(eid, "10.0.0.1")
     xml = tmp_path / "scan.xml"
     xml.write_text(NMAP)

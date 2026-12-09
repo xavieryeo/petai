@@ -6,7 +6,6 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from .approvals import ApprovalService
 from .authorization import AuthorizationDenied, ExecutionAuthorization
 from .db import Database
 from .executor import Executor
@@ -29,12 +28,11 @@ class JobDispatcher:
         reasoning: ReasoningRunner,
         executor: Executor,
         authorization: ExecutionAuthorization,
-        approvals: ApprovalService,
         provider_state: ProviderStateStore,
     ):
         self.db, self.tasks = db, tasks
         self.handlers, self.reasoning, self.executor = handlers, reasoning, executor
-        self.authorization, self.approvals, self.provider_state = authorization, approvals, provider_state
+        self.authorization, self.provider_state = authorization, provider_state
 
     @asynccontextmanager
     async def session(self) -> AsyncGenerator[None]:
@@ -170,11 +168,6 @@ class JobDispatcher:
                 usage=usage,
                 pending_job={"kind": "step"},
             )
-            return
-        if decision.needs_approval:
-            ap_id = self.approvals.request(t, job, decision.reason)
-            cp["awaiting_approval"] = ap_id
-            tasks.transition(tid, TaskState.WAITING, reason=f"awaiting approval {ap_id}", checkpoint=cp, usage=usage)
             return
         tasks.transition(
             tid, TaskState.READY, reason="needs execution", checkpoint=cp, usage=usage, pending_job=job.model_dump()

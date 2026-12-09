@@ -1,9 +1,8 @@
-"""Validate queued execution against current scope and exact human approvals."""
+"""Validate queued execution against the task and the engagement's current scope."""
 
 import time
 from dataclasses import dataclass
 
-from .approvals import ApprovalService
 from .db import Database, loads
 from .engagements import EngagementService
 from .models import ExecJob, TaskState
@@ -28,11 +27,10 @@ class AuthorizedExecution:
 
 
 class ExecutionAuthorization:
-    def __init__(self, db: Database, tasks: TaskRegistry, engagements: EngagementService, approvals: ApprovalService):
+    def __init__(self, db: Database, tasks: TaskRegistry, engagements: EngagementService):
         self.db = db
         self.tasks = tasks
         self.engagements = engagements
-        self.approvals = approvals
 
     def check(self, task: dict, job: ExecJob) -> Decision:
         address = None
@@ -41,14 +39,7 @@ class ExecutionAuthorization:
             if target is None or target["engagement_id"] != task["engagement_id"]:
                 return Decision(allowed=False, reason="target does not belong to the engagement")
             address = target["address"]
-        decision = self.engagements.policy(task["engagement_id"]).check_exec(job.argv, target_address=address)
-        if not decision.allowed:
-            return decision
-        if job.approval_id:
-            if not self.approvals.matches(task, job):
-                return Decision(allowed=False, reason="approval is missing, stale, or for a different action")
-            return Decision(allowed=True)
-        return decision
+        return self.engagements.policy(task["engagement_id"]).check_exec(job.argv, target_address=address)
 
     def authorize(self, task_id: str, job: ExecJob) -> AuthorizedExecution:
         task = self.tasks.get(task_id)
@@ -65,7 +56,7 @@ class ExecutionAuthorization:
             message = "execution does not match the admitted job"
             raise AuthorizationDenied(message)
         decision = self.check(task, job)
-        if not decision.allowed or decision.needs_approval:
+        if not decision.allowed:
             raise AuthorizationDenied(decision.reason)
         return AuthorizedExecution(task_id, task["engagement_id"], task["target_id"], job.model_dump_json())
 
@@ -84,7 +75,7 @@ class ExecutionAuthorization:
         self.revalidate(request)
         self.db.event(
             "exec.authorized",
-            {"approval_id": request.job.approval_id},
+            {"argv": request.job.argv},
             task_id=request.task_id,
             engagement_id=request.engagement_id,
         )

@@ -2,29 +2,23 @@ import asyncio
 import os
 import sys
 import time
-from pathlib import Path
 
 import pytest
 from conftest import make_case, scope
 
-from petai.authorization import AuthorizationDenied, AuthorizedExecution, ExecutionAuthorization
+from petai.authorization import AuthorizationDenied, ExecutionAuthorization
 from petai.executor import Executor, pid_alive
 from petai.models import ExecJob, TaskSpec, TaskState
 from petai.recovery import RecoveryService
 
 
-def prepare_execution(case, job=None, *, approval=False):
-    job = job or ExecJob(argv=["true"], purpose="test")
-    eid = case.create_engagement(
-        "test",
-        scope(
-            allowed_tools=["true", "echo", Path(sys.executable).name], approval_required=["true"] if approval else []
-        ),
-    )
+def prepare_execution(case, job=None):
+    job = job or ExecJob(argv=["echo", "10.0.0.7"], purpose="test")
+    eid = case.create_engagement("test", scope())
     tid = case.tasks.create(eid, TaskSpec(type="test.noop", objective="test"))
     case.tasks.transition(tid, TaskState.READY, pending_job=job.model_dump())
     case.tasks.transition(tid, TaskState.RUNNING)
-    authorization = ExecutionAuthorization(case.db, case.tasks, case.engagements, case.approvals)
+    authorization = ExecutionAuthorization(case.db, case.tasks, case.engagements)
     return eid, tid, job, authorization, Executor(case.db, case.artifacts, authorization)
 
 
@@ -34,7 +28,7 @@ def test_executor_revalidates_current_authority_before_spawning(tmp_path, monkey
     eid, tid, job, authorization, executor = prepare_execution(case)
     request = authorization.authorize(tid, job)
     if change == "scope":
-        case.engagements.update_scope(eid, scope(allowed_tools=[]))
+        case.engagements.update_scope(eid, scope(exclude=["10.0.0.7"]))
     elif change == "cancel":
         case.tasks.request_cancel(tid)
     elif change == "deadline":
@@ -53,44 +47,6 @@ def test_executor_revalidates_current_authority_before_spawning(tmp_path, monkey
     with pytest.raises(AuthorizationDenied):
         asyncio.run(executor.run(request))
     assert case.db.one("SELECT COUNT(*) n FROM executions")["n"] == 0
-
-
-@pytest.mark.parametrize("invalid", ["missing", "pending", "denied", "wrong_task", "changed_action"])
-def test_approval_cannot_be_bypassed_with_an_id_or_forged_request(tmp_path, monkeypatch, invalid):
-    case, _ = make_case(tmp_path)
-    eid, tid, job, _, executor = prepare_execution(case, approval=True)
-    if invalid != "missing":
-        approved_task = tid
-        if invalid == "wrong_task":
-            approved_task = case.tasks.create(eid, TaskSpec(type="test.noop", objective="another"))
-        approved_job = job.model_copy(update={"purpose": "different"}) if invalid == "changed_action" else job
-        approval_id = case.approvals.request(case.tasks.get(approved_task), approved_job, "test")
-        if invalid != "pending":
-            case.decide_approval(approval_id, invalid != "denied", actor="tester")
-        job = job.model_copy(update={"approval_id": approval_id})
-    case.tasks.update(tid, pending_job=job.model_dump())
-    forged = AuthorizedExecution(tid, eid, None, job.model_dump_json())
-
-    async def forbidden(*_args, **_kw):
-        pytest.fail("invalid approval reached subprocess creation")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
-    with pytest.raises(AuthorizationDenied):
-        asyncio.run(executor.run(forged))
-
-
-def test_approval_is_bound_to_one_execution(tmp_path):
-    case, _ = make_case(tmp_path)
-    _, tid, job, authorization, executor = prepare_execution(case, approval=True)
-    approval_id = case.approvals.request(case.tasks.get(tid), job, "test")
-    case.decide_approval(approval_id, True, actor="tester")
-    job = job.model_copy(update={"approval_id": approval_id})
-    case.tasks.update(tid, pending_job=job.model_dump())
-    request = authorization.authorize(tid, job)
-    assert asyncio.run(executor.run(request)).status == "completed"
-    with pytest.raises(AuthorizationDenied, match="stale"):
-        asyncio.run(executor.run(request))
-    assert case.db.one("SELECT COUNT(*) n FROM executions")["n"] == 1
 
 
 def test_spawn_failure_records_failure_and_releases_process_resources(tmp_path, monkeypatch):

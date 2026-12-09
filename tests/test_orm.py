@@ -1,6 +1,5 @@
 """The database layer: transaction rules, migrations, and the models matching the schema."""
 
-import importlib.util
 import re
 from pathlib import Path
 
@@ -9,21 +8,12 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy.exc import InvalidRequestError
 
-from petai.db import SCHEMA_VERSION, Database, SchemaError
-from petai.migrations import BASELINE, head_revision
+from petai.db import Database, SchemaError
+from petai.migrations import head_revision
 from petai.orm import Base, Engagement
 from petai.workspace import initialize_workspace, open_workspace
 
 PACKAGE = Path(__file__).parents[1] / "petai"
-
-
-def _schema_v3() -> str:
-    """The frozen DDL of the last release before Alembic, from the baseline revision."""
-    path = PACKAGE / "migrations" / "versions" / "0001_schema_v3.py"
-    spec = importlib.util.spec_from_file_location("baseline", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.SCHEMA_V3
 
 
 def _engagement(db, eid="ENG-0001", name="e"):
@@ -37,15 +27,7 @@ def test_models_match_the_migrated_schema(tmp_path):
         context = MigrationContext.configure(
             s.connection(), opts={"compare_type": True, "compare_server_default": True}
         )
-        diffs = compare_metadata(context, Base.metadata)
-    # SQLite lets a non-INTEGER PRIMARY KEY hold NULL unless declared NOT NULL, which
-    # the v3 schema never did. The ORM never writes a NULL key; nothing else may differ.
-    unexpected = [d for d in diffs if not (isinstance(d, list) and d[0][0] == "modify_nullable" and d[0][3] in _pks())]
-    assert unexpected == []
-
-
-def _pks() -> set[str]:
-    return {col.name for table in Base.metadata.tables.values() for col in table.primary_key.columns}
+        assert compare_metadata(context, Base.metadata) == []
 
 
 def test_application_code_uses_the_orm_not_raw_sql():
@@ -114,33 +96,6 @@ def test_read_only_workspace_reads_but_refuses_writes(tmp_path):
             _engagement(ws.db)
 
 
-def _pre_alembic_v3(home: Path) -> None:
-    home.mkdir()
-    db = Database(home / "petai.db")
-    db.execute("BEGIN")
-    for statement in _schema_v3().split(";"):
-        if statement.strip():
-            db.execute(statement)
-    db.execute("INSERT INTO meta VALUES ('schema_version', '3')")
-    db.execute("INSERT INTO engagements VALUES ('ENG-0001', 'kept', '{}', 1.0)")
-    db.execute("COMMIT")
-    db.close()
-
-
-def test_pre_alembic_v3_workspace_is_handed_to_alembic(tmp_path):
-    home = tmp_path / "ws"
-    _pre_alembic_v3(home)
-    with pytest.raises(SchemaError, match="schema 3; expected 4"), open_workspace(home):
-        pytest.fail("pre-Alembic workspace opened without migrating")
-    initialize_workspace(home)
-    initialize_workspace(home)  # idempotent
-    with open_workspace(home, read_only=True) as ws:
-        assert ws.db.schema_version() == SCHEMA_VERSION == 4
-        assert ws.db.one("SELECT version_num FROM alembic_version")[0] == head_revision()
-        assert ws.db.one("SELECT name FROM engagements")["name"] == "kept"
-        assert ws.db.one("PRAGMA integrity_check")[0] == "ok"
-
-
 def test_unknown_alembic_revision_is_refused_unchanged(tmp_path):
     initialize_workspace(tmp_path)
     with open_workspace(tmp_path) as ws:
@@ -148,26 +103,18 @@ def test_unknown_alembic_revision_is_refused_unchanged(tmp_path):
     before = (tmp_path / "petai.db").read_bytes()
     with pytest.raises(SchemaError, match="newer than this application"):
         initialize_workspace(tmp_path)
-    with pytest.raises(SchemaError, match="petai init"), open_workspace(tmp_path, read_only=True):
+    with pytest.raises(SchemaError, match="newer than this application"), open_workspace(tmp_path, read_only=True):
         pytest.fail("unknown revision opened")
     assert (tmp_path / "petai.db").read_bytes() == before
 
 
-def test_hand_edited_schema_version_is_refused(tmp_path):
-    initialize_workspace(tmp_path)
-    with open_workspace(tmp_path) as ws:
-        ws.db.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
-    with pytest.raises(SchemaError, match="changed by hand"):
-        initialize_workspace(tmp_path)
-
-
-def test_baseline_is_the_first_revision():
+def test_initial_schema_is_the_first_revision():
     from alembic.script import ScriptDirectory  # noqa: PLC0415
 
     from petai.migrations import _config  # noqa: PLC0415
 
     script = ScriptDirectory.from_config(_config())
-    assert script.get_base() == BASELINE
+    assert script.get_base() == "0001"
     assert script.get_current_head() == head_revision()
 
 
