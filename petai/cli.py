@@ -70,9 +70,12 @@ class UsageError(Exception):
 # Commands open the database read-only unless the action writes, so a new
 # action that writes fails loudly instead of quietly gaining write access.
 def cmd_engagement(args):
+    if args.mode == "new" and args.action != "create":
+        message = "`new` only goes with create: petai engagement create new --file FILE"
+        raise UsageError(message)
     match args.action:
-        case "init":
-            _init_engagement_file(args)
+        case "create" if args.mode == "new":
+            _write_engagement_template(args)
         case "create":
             _create_engagement(args)
         case "show":
@@ -85,17 +88,25 @@ def cmd_engagement(args):
             raise NotImplementedError(args.action)
 
 
-def _init_engagement_file(args):
-    """Write a commented template to edit; needs no workspace and opens no database."""
+CREATE_NEW_HINT = "For a commented template to edit, run `petai engagement create new --file FILE`."
+
+
+def _write_engagement_template(args):
+    """`create new`: write a template to edit; needs no workspace and opens no database."""
     if not args.file:
-        message = "engagement init requires --file FILE (where to write the template)"
+        message = "engagement create new requires --file FILE (where to write the template)"
         raise UsageError(message)
     write_engagement_template(args.file)
     print(f"wrote {args.file}; edit it, then run `petai engagement create --file {args.file}`")
 
 
 def _create_engagement(args):
-    engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
+    try:
+        engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
+    except (UsageError, EngagementFileError) as exc:
+        # Every problem with the file gets the same way forward.
+        message = f"{exc}\n{CREATE_NEW_HINT}"
+        raise type(exc)(message) from exc
     with open_workspace(_home(args)) as ws:
         _print_id(EngagementService(ws.db).create_engagement(engagement.name, engagement.scope))
 
@@ -288,8 +299,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init").set_defaults(fn=cmd_init)
 
     e = sub.add_parser("engagement")
-    e.add_argument("action", choices=["init", "create", "list", "show", "update"])
-    e.add_argument("--file", help="TOML engagement file: name and [scope] (init writes a template to edit)")
+    e.add_argument("action", choices=["create", "list", "show", "update"])
+    e.add_argument(
+        "mode",
+        nargs="?",
+        choices=["new"],
+        help="create new: write a template to edit instead of creating an engagement",
+    )
+    e.add_argument("--file", help="TOML engagement file: name and [scope] (create new writes a template to edit)")
     e.set_defaults(fn=cmd_engagement)
 
     t = sub.add_parser("target")

@@ -13,7 +13,6 @@ from petai.workspace import initialize_workspace, open_workspace
 
 # Every subcommand action, and whether it may write to the database.
 ACCESS = {
-    ("engagement", "init"): "none",  # writes a template file; no workspace
     ("engagement", "create"): "write",
     ("engagement", "list"): "read",
     ("engagement", "show"): "read",
@@ -91,7 +90,7 @@ def test_every_cli_action_is_classified():
     assert set(_parser_actions()) == set(ACCESS)
 
 
-@pytest.mark.parametrize(("command", "access"), sorted((c, a) for c, a in ACCESS.items() if a != "none"))
+@pytest.mark.parametrize(("command", "access"), sorted(ACCESS.items()))
 def test_action_opens_the_database_only_as_writable_as_it_needs(opened, command, access):
     argv = ARGV.get(command, list(command))
     assert opened(argv) is (access == "read")
@@ -158,30 +157,48 @@ def test_updating_from_an_unchanged_file_journals_nothing(workspace, tmp_path, c
     assert kinds == ["engagement.created"]
 
 
-def test_engagement_init_writes_the_template_without_a_workspace(tmp_path, monkeypatch, capsys):
+def test_create_new_writes_the_template_without_a_workspace(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli, "open_workspace", lambda *_a, **_k: pytest.fail("init opened a workspace"))
-    cli.main(["--home", str(tmp_path / "no-workspace"), "engagement", "init", "--file", "acme.toml"])
+    monkeypatch.setattr(cli, "open_workspace", lambda *_a, **_k: pytest.fail("create new opened a workspace"))
+    cli.main(["--home", str(tmp_path / "no-workspace"), "engagement", "create", "new", "--file", "acme.toml"])
     assert (tmp_path / "acme.toml").read_text() == engagement_template()
     assert "petai engagement create --file acme.toml" in capsys.readouterr().out
     assert not (tmp_path / "no-workspace").exists()
 
 
-def test_engagement_init_never_overwrites(tmp_path, capsys):
+def test_create_new_never_overwrites(tmp_path, capsys):
     path = tmp_path / "acme.toml"
     path.write_text("real engagement")
     with pytest.raises(SystemExit) as exit_info:
-        cli.main(["engagement", "init", "--file", str(path)])
+        cli.main(["engagement", "create", "new", "--file", str(path)])
     assert exit_info.value.code == 1
     assert "already exists" in capsys.readouterr().err
     assert path.read_text() == "real engagement"
 
 
-def test_engagement_init_without_a_file_is_a_usage_error(capsys):
+def test_create_new_without_a_file_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as exit_info:
-        cli.main(["engagement", "init"])
+        cli.main(["engagement", "create", "new"])
     assert exit_info.value.code == 2
-    assert "engagement init requires --file FILE" in capsys.readouterr().err
+    assert "engagement create new requires --file FILE" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("action", ["list", "show", "update"])
+def test_new_only_goes_with_create(workspace, capsys, action):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--home", str(workspace), "engagement", action, "new"])
+    assert exit_info.value.code == 2
+    assert "`new` only goes with create" in capsys.readouterr().err
+
+
+HINT = "petai engagement create new --file FILE"
+
+
+def test_create_without_a_file_points_to_create_new(workspace, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main(["--home", str(workspace), "engagement", "create"])
+    assert exit_info.value.code == 2
+    assert HINT in capsys.readouterr().err
 
 
 def _without_comments_reordered(template: str) -> str:
@@ -203,7 +220,9 @@ def test_unedited_template_is_refused(workspace, tmp_path, capsys, action, varia
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["--home", str(workspace), "engagement", action, "--file", str(path)])
     assert exit_info.value.code == 1
-    assert "unedited template" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "unedited template" in err
+    assert (HINT in err) is (action == "create")  # the hint is for creating, not updating
     assert len(_engagements(workspace)) == 1
     cli.main(["--home", str(workspace), "engagement", "show"])
     assert json.loads(capsys.readouterr().out)["scope"]["include"] == ["10.0.0.0/24"]
@@ -269,6 +288,7 @@ def test_bad_engagement_file_is_reported_without_writing(workspace, tmp_path, ca
     assert exit_info.value.code == 1
     err = capsys.readouterr().err
     assert message in err
+    assert HINT in err  # every create error points to the template
     assert "Traceback" not in err
     assert _engagements(workspace) == []
 
