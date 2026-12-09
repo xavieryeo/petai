@@ -33,7 +33,7 @@ class EngagementFileError(ValueError):
 
 
 def engagement_template() -> str:
-    """The commented starting point that `petai engagement init` writes."""
+    """The commented starting point that `petai engagement create new` writes."""
     return files("petai").joinpath("templates", "engagement.toml").read_text()
 
 
@@ -53,7 +53,7 @@ def write_engagement_template(path: str | Path) -> None:
 def load_engagement_file(path: str | Path) -> EngagementFile:
     path = Path(path)
     if path.suffix.lower() == ".json":
-        message = f"{path}: engagement files are TOML now; `petai engagement init --file FILE` writes one to edit"
+        message = f"{path}: engagement files are TOML now; `petai engagement create new --file FILE` writes one to edit"
         raise EngagementFileError(message)
     try:
         engagement = _parse_engagement(path.read_text())
@@ -69,7 +69,7 @@ def load_engagement_file(path: str | Path) -> EngagementFile:
     # Compare what the file means, not its bytes: comments, spacing and key order
     # do not make the template's placeholder engagement any less of a placeholder.
     if engagement.model_dump() == _parse_engagement(engagement_template()).model_dump():
-        message = f"{path} is the unedited template from `petai engagement init`; set its name and [scope] first"
+        message = f"{path} is the unedited template from `petai engagement create new`; set its name and [scope] first"
         raise EngagementFileError(message)
     return engagement
 

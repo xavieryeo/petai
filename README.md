@@ -79,7 +79,7 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run 
 uv sync --locked
 export PETAI_HOME=./engagement
 uv run petai init                            # writes petai.toml with concurrency defaults
-uv run petai engagement init --file lab.toml      # writes a commented template; edit it first
+uv run petai engagement create new --file lab.toml   # writes a commented template; edit it first
 uv run petai engagement create --file lab.toml
 uv run petai target add 10.10.10.5
 uv run petai task add --type recon.port_scan --target TGT-0001 --objective "Enumerate services"
@@ -96,7 +96,7 @@ uv run petai metrics             # queue waits, fairness, tokens, retries, denia
 uv run petai export              # Obsidian-compatible notes
 ```
 
-Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds an engagement's name and rules of engagement. `petai engagement init --file FILE` writes a commented template ([`petai/templates/engagement.toml`](petai/templates/engagement.toml)) and never overwrites a file. `create` and `update` refuse the template until it is edited; the check compares the parsed engagement, so comments, spacing and key order do not matter. `petai engagement update --file FILE` makes an engagement match its edited file and journals what changed; `petai engagement show` prints the stored engagement. The workspace database stays the source of truth. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
+Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds an engagement's name and rules of engagement. `petai engagement create new --file FILE` writes a commented template ([`petai/templates/engagement.toml`](petai/templates/engagement.toml)) and never overwrites a file. `create` and `update` refuse the template until it is edited, and every `create` error points to `create new`; the check compares the parsed engagement, so comments, spacing and key order do not matter. `petai engagement update --file FILE` makes an engagement match its edited file and journals what changed; `petai engagement show` prints the stored engagement. The workspace database stays the source of truth. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
 
 Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.investigate` (a loop of model reasoning, a policy-checked command and evidence-cited observations), `review.finding`, `report.draft`.
 
