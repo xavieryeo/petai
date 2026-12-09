@@ -36,7 +36,7 @@ def test_read_only_open_validates_without_migrating_and_closes(tmp_path):
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         db.one("SELECT 1")
     with open_workspace(home) as ws:
-        ws.db.execute("UPDATE meta SET value='2' WHERE key='schema_version'")
+        ws.db.execute("DELETE FROM alembic_version")
     before = (home / "petai.db").read_bytes()
     with pytest.raises(SchemaError, match="petai init"), open_workspace(home, read_only=True):
         pytest.fail("incompatible schema opened")
@@ -46,9 +46,9 @@ def test_read_only_open_validates_without_migrating_and_closes(tmp_path):
 def test_future_schema_is_not_modified_by_initializer(tmp_path):
     initialize_workspace(tmp_path)
     with open_workspace(tmp_path) as ws:
-        ws.db.execute("UPDATE meta SET value='999' WHERE key='schema_version'")
+        ws.db.execute("UPDATE alembic_version SET version_num='9999'")
     before = (tmp_path / "petai.db").read_bytes()
-    with pytest.raises(SchemaError, match="unsupported"):
+    with pytest.raises(SchemaError, match="newer than this application"):
         initialize_workspace(tmp_path)
     assert (tmp_path / "petai.db").read_bytes() == before
 
@@ -79,7 +79,6 @@ def test_commands_only_construct_their_dependencies_and_close_databases(tmp_path
         ["engagement", "show"],
         ["target", "list"],
         ["task", "list"],
-        ["approvals", "list"],
         ["obs", "list"],
         ["metrics"],
         ["provider", "status"],

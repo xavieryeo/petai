@@ -152,7 +152,7 @@ INVESTIGATE_INSTRUCTION = """Work towards the task objective.
 1. Record new observations strictly supported by the numbered output in context
    (cite artifact_id and [first_line, last_line]). Use kind "finding" only for security-relevant issues.
 2. Choose ONE next_action:
-   - "exec": a single command as argv (no shell), using only tools in scope.allowed_tools and hosts in scope.
+   - "exec": a single command as argv (no shell), naming only hosts in scope.
    - "spawn": list narrower sub-objectives for separate tasks (only if genuinely independent).
    - "done": the objective is met or cannot be advanced; give a short summary.
 Prefer the least intrusive action that answers the question. Do not repeat a command already in recent_executions."""

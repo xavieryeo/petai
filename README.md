@@ -11,7 +11,7 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 | Workspace | `petai/workspace.py` | Paths, loaded configuration and one scoped database connection; explicit initialization and migration |
 | Database | `petai/db.py`, `petai/orm.py`, `petai/migrations/` | SQLAlchemy models and transactions over one SQLite connection; Alembic migrations |
 | Composition | `petai/bootstrap.py`, `petai/cli.py` | Construct only the services needed by a command; build a fresh scheduler for each run |
-| Engagements / approvals | `petai/engagements.py`, `petai/approvals.py` | Scope, targets and durable human decisions |
+| Engagements | `petai/engagements.py` | Scope and targets |
 | Task registry | `petai/tasks.py` | Persistent DAG, materialised ancestry paths, state machine, idempotency keys |
 | Scheduler | `petai/scheduler.py` | DAG readiness → smooth weighted round robin across targets → priority + aging → admission. Run lock, leases, cancellation, deadlines, journalled decisions |
 | Job coordinator | `petai/jobs.py` | Dispatch to runners and apply outcomes through the task state machine, including retries and budgets |
@@ -20,14 +20,14 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 | Resource governor | `petai/governor.py` | Run-local global / per-provider / per-target slots and individually tracked grants |
 | Provider state | `petai/provider_state.py` | Durable pause/resume state, quota vs throttle handling; independent of scheduler counters |
 | Model router | `petai/router.py` | One shared model and reasoning effort for every LLM workload |
-| Policy engine | `petai/policy.py` | Scope (IP/CIDR/hostname globs), tool allowlist, denied args, human approval gates |
+| Policy engine | `petai/policy.py` | Scope (IP/CIDR/hostname globs) |
 | Executor | `petai/executor.py`, `petai/authorization.py` | Revalidate authorized requests at execution, own child processes, deadlines, process-group kill, output → immutable artifacts |
 | Artifact engine | `petai/artifacts.py` | Content-addressed blobs (sha256), typed nodes and edges, recursive lineage |
 | Knowledge engine | `petai/knowledge.py` | Versioned observations, evidence by line/byte range with excerpt hashes, verification |
 | Context engine | `petai/context.py` | Per-invocation bundle (ancestry, live observations, full numbered output and evidence), persisted as an artifact |
 | Providers | `petai/providers/` | Claude through the Claude Agent SDK (native Claude Code login, built-in tools disabled), fake for tests |
 
-**Handlers** (`petai/handlers/`) are cheap step functions. They receive task-local data and capabilities for reading artifacts, recording observations, submitting children, and writing reports. They return the next job they need (`ReasonJob`, `ExecJob`, `Wait`, `Done`, `Fail`), and the scheduler admits it against the governor. No slot is held while a task waits: this is cooperative multitasking at task level. Models propose actions as structured output; the executor rechecks the current scope, task status, budget, and exact approval before starting a process. Approvals apply to one execution of their recorded action.
+**Handlers** (`petai/handlers/`) are cheap step functions. They receive task-local data and capabilities for reading artifacts, recording observations, submitting children, and writing reports. They return the next job they need (`ReasonJob`, `ExecJob`, `Wait`, `Done`, `Fail`), and the scheduler admits it against the governor. No slot is held while a task waits: this is cooperative multitasking at task level. Models propose actions as structured output; the executor rechecks the current scope, task status and budget before starting a process. Any installed program may run; the scope limits only the hosts a command names (its target and any host in its arguments).
 
 `Workspace` has only `home`, `config`, and `db`. The former `Runtime` API and `StepContext.rt` have been removed. Components receive explicit dependencies; no component looks up services through the workspace. These Python boundaries prevent accidental access, but do not sandbox hostile handlers or subprocesses.
 
@@ -35,13 +35,13 @@ Storage: `petai.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutabl
 
 Application code reaches the database through SQLAlchemy models (`petai/orm.py`). Every access runs in an explicit transaction: `with db:` for writes (`BEGIN IMMEDIATE`, nestable) and `with db.read():` for reads. The session never starts one by itself, so a query outside both fails instead of holding a lock or losing a write. Each transaction ends with the session cleared, so a long-running scheduler always reads current rows, including changes made by the CLI. Services return plain dicts with JSON columns decoded; those are copies, so callers can change them and pass them back. The raw `db.execute`, `db.one` and `db.all` helpers remain for tests and diagnostics, and a test keeps them out of application code.
 
-Alembic owns the schema (`petai/migrations/versions/`). `petai init` applies migrations in-process under the workspace lock; there is no `alembic.ini`. To add a migration, write a revision in `petai/migrations/versions/` with `down_revision` set to the current head and update the models; `tests/test_orm.py` fails if the models and the migrated schema differ. Revision `0001` is the pre-Alembic schema v3 verbatim. Workspaces from earlier releases are upgraded to v3 if needed, stamped at `0001`, then migrated forward; their history is preserved. Revision `0002` records schema version 4 in `meta`, which earlier releases refuse to open or re-initialize. Revision `0003` removes the scope time window (`not_before`/`not_after`); each engagement that had a window set gets an `engagement.scope_updated` journal event showing it was removed.
+Alembic owns the schema (`petai/migrations/versions/`). `petai init` applies migrations in-process under the workspace lock; there is no `alembic.ini`. Revision `0001` is the initial schema. To change the schema, write a revision in `petai/migrations/versions/` with `down_revision` set to the current head and update the models; `tests/test_orm.py` fails if the models and the migrated schema differ. A workspace at an older revision must be migrated with `petai init` before other commands open it, and one at a revision this release does not know is refused unchanged.
 
 ### Workspace and run lifecycle
 
 `petai init` creates a workspace or explicitly migrates an existing one. Stop the scheduler before upgrading: initialization and scheduling share an exclusive lock. All other commands open existing state and validate the schema. Inspection commands use SQLite read-only connections and do not initialize schema or artifact directories. Export writes generated notes, while reading workspace state through a read-only connection.
 
-Workspace initialization and scheduling hold an exclusive `flock` on a descriptor for the workspace directory itself; there is no lock file. The lock follows the directory's inode, so symlink aliases, bind mounts and a renamed workspace all conflict, across network, PID and mount namespaces that share the filesystem. The kernel releases it when the descriptor closes, including on a crash, and executed tools never inherit it. A directory created at the path of a moved workspace is a different workspace and can be locked; a running scheduler checks every tick that its path still resolves to the locked directory, and stops and cancels its work if the workspace was moved, replaced or deleted. Do not move a workspace while a scheduler runs. Stop schedulers and migrations from versions that locked `scheduler.lock` before upgrading; that file is no longer used and can be removed.
+Workspace initialization and scheduling hold an exclusive `flock` on a descriptor for the workspace directory itself; there is no lock file. The lock follows the directory's inode, so symlink aliases, bind mounts and a renamed workspace all conflict, across network, PID and mount namespaces that share the filesystem. The kernel releases it when the descriptor closes, including on a crash, and executed tools never inherit it. A directory created at the path of a moved workspace is a different workspace and can be locked; a running scheduler checks every tick that its path still resolves to the locked directory, and stops and cancels its work if the workspace was moved, replaced or deleted. Do not move a workspace while a scheduler runs.
 
 The lock is cooperative, not an authorization boundary. A local process that can open the workspace directory can also take the lock and prevent scheduling; restrict the workspace with directory permissions. Atomic READY-task claims reject stale, cancelled or expired selections but do not enable multiple schedulers: recovery and resource admission still depend on exclusive workspace ownership.
 
@@ -79,13 +79,12 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run 
 uv sync --locked
 export PETAI_HOME=./engagement
 uv run petai init                            # writes petai.toml with concurrency defaults
-uv run petai engagement create new --file lab.toml   # writes a commented template; edit it first
+uv run petai engagement template --file lab.toml   # writes a commented template; edit it first
 uv run petai engagement create --file lab.toml
 uv run petai target add 10.10.10.5
 uv run petai task add --type recon.port_scan --target TGT-0001 --objective "Enumerate services"
 uv run petai task add --type report.draft --depends TASK-0001 --objective "Report"
 uv run petai run                 # Claude; `uv run petai run --fake` for a dry run
-uv run petai approvals list      # approve / deny gated commands, then `uv run petai run` again
 uv run petai task list
 uv run petai obs list
 uv run petai obs show OBS-0001
@@ -96,7 +95,9 @@ uv run petai metrics             # queue waits, fairness, tokens, retries, denia
 uv run petai export              # Obsidian-compatible notes
 ```
 
-Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds an engagement's name and rules of engagement. `petai engagement create new --file FILE` writes a commented template ([`petai/templates/engagement.toml`](petai/templates/engagement.toml)) and never overwrites a file. `create` and `update` refuse the template until it is edited, and every `create` error points to `create new`; the check compares the parsed engagement, so comments, spacing and key order do not matter. `petai engagement update --file FILE` makes an engagement match its edited file and journals what changed; `petai engagement show` prints the stored engagement. The workspace database stays the source of truth. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
+Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds an engagement's name and rules of engagement. `petai engagement template --file FILE` writes a commented template ([`petai/templates/engagement.toml`](petai/templates/engagement.toml)) and never overwrites a file. `create` and `update` refuse the template until it is edited, and every `create` error points to `template`; the check compares the parsed engagement, so comments, spacing and key order do not matter. `petai engagement update --file FILE` makes an engagement match its edited file and journals what changed; `petai engagement show` prints the stored engagement. The workspace database stays the source of truth. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
+
+`petai -e ENG-0001 engagement delete` archives an engagement: its data stays, but it drops out of `engagement list` (`--archived` shows it), is never the default engagement, and refuses new targets, tasks (including agents' child tasks) and scope changes until `petai -e ENG-0001 engagement restore`. Add `--purge` to remove the engagement and everything recorded under it instead: targets, tasks, executions, invocations, observations and evidence, artifact nodes and edges, and blobs no other engagement uses. The journal is kept, and gains an `engagement.purged` event with the name, scope and what was removed. Delete only ever acts on the engagement named by `-e`, shows what it would change and changes nothing until you add `--yes`, refuses while the engagement has unfinished tasks, and refuses while a scheduler holds the workspace lock: stop `petai run` first. Only the CLI deletes: no handler capability archives or purges an engagement.
 
 Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.investigate` (a loop of model reasoning, a policy-checked command and evidence-cited observations), `review.finding`, `report.draft`.
 
@@ -108,7 +109,7 @@ Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.inve
 | Evidence-based finding reviews (`review.finding`) | `claude-opus-4-6` | `high`, adaptive thinking |
 | Report drafting (`report.draft`, when findings exist and `use_model` is true) | `claude-opus-4-6` | `high`, adaptive thinking |
 
-These are the only built-in tasks that call an LLM. Port scanning and XML parsing, scheduling, routing, resource limits, policy and approval checks, evidence integrity checks, and exports are deterministic. A report with no findings, or with `use_model` set to false, is assembled in Python.
+These are the only built-in tasks that call an LLM. Port scanning and XML parsing, scheduling, routing, resource limits, policy checks, evidence integrity checks, and exports are deterministic. A report with no findings, or with `use_model` set to false, is assembled in Python.
 
 Every reasoning job uses the scalar `model` and `effort` settings under `[providers.claude]` in `petai.toml`. Claude uses the native Claude Code login. Reviews run in fresh sessions using the finding and its evidence.
 
@@ -118,7 +119,7 @@ The configured provider is always enabled. PETAI imposes no per-invocation timeo
 
 PETAI sends context without token budgets, excerpt truncation, or observation/execution count caps, and captures full command output. Claude SDK calls have no PETAI turn cap. The SDK and model's own limits still apply. Legacy `context_token_budget` and `max_output_bytes` settings are ignored and can be removed. Command output is collected in memory before being stored as an artifact.
 
-`slots` limits simultaneous calls. Ordinary provider failures use the task's retry budget. Rate-limit responses, exhausted quotas, and authentication errors pause the provider. Legacy `circuit_breaker_failures` and `circuit_breaker_cooldown_s` settings are ignored and can be removed; existing circuit-breaker pauses are cleared during explicit migration with `petai init`.
+`slots` limits simultaneous calls. Ordinary provider failures use the task's retry budget. Rate-limit responses, exhausted quotas, and authentication errors pause the provider. Legacy `circuit_breaker_failures` and `circuit_breaker_cooldown_s` settings are ignored and can be removed.
 
 Model and effort are included in the invocation context artifacts and the events shown by `petai explain`. Metrics group invocations by model. `petai init` writes these defaults for new workspaces and migrates existing databases, preserving tasks, invocation records, evidence, and the event journal. Normal opens reject incompatible schemas without migrating them. For an older configuration, remove `provider_order`, `[task_providers]`, and other provider sections, and replace the `models` map with `model = "claude-opus-4-6"` under `[providers.claude]`.
 

@@ -25,15 +25,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, Self
 
-from sqlalchemy import create_engine, event, inspect, select
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from .orm import Counter, Event, Meta
-
-# PETAI's schema version, kept in `meta` so that releases from before Alembic refuse
-# newer workspaces. Alembic's revision is the authority for what has been applied.
-SCHEMA_VERSION = 4
+from .orm import Counter, Event
 
 
 class SchemaError(ValueError):
@@ -149,13 +145,6 @@ class Database:
             )
 
     # -- schema ---------------------------------------------------------
-    def schema_version(self) -> int | None:
-        with self.read() as s:
-            if not inspect(s.connection()).has_table("meta"):
-                return None
-            value = s.scalar(select(Meta.value).where(Meta.key == "schema_version"))
-        return int(value) if value is not None else None
-
     def validate_schema(self) -> None:
         from .migrations import check_current  # noqa: PLC0415 - migrations import this module
 

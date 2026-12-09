@@ -19,7 +19,7 @@ from .db import Database
 from .governor import Grant, ResourceGovernor
 from .jobs import JobDispatcher
 from .models import TERMINAL, ExecJob, ReasonJob, StepJob, TaskState, parse_job
-from .orm import Approval, ProviderState, Target, Task
+from .orm import ProviderState, Target, Task
 from .recovery import RecoveryService
 from .router import ModelRouter, Route
 from .run_lock import SchedulerLocked, WorkspaceLease, WorkspaceMoved, workspace_lock
@@ -137,8 +137,7 @@ class Scheduler:
     def summary(self) -> dict[str, Any]:
         with self.db.read() as s:
             states = dict(s.execute(select(Task.state, func.count()).group_by(Task.state)).all())
-            pending = s.scalar(select(func.count()).select_from(Approval).where(Approval.status == "pending"))
-        return {"states": states, "pending_approvals": pending}
+        return {"states": states}
 
     def _worth_waiting(self, horizon: float) -> bool:
         """Keep running if READY work is only held back by a provider pause that ends soon."""
@@ -166,7 +165,7 @@ class Scheduler:
         if not worker.cancelling():
             worker.cancel()
 
-    # -- promotion: dependency resolution, children, approvals, cancellation ---
+    # -- promotion: dependency resolution, children, cancellation -------------
     def promote(self) -> None:
         tasks = self.tasks
         now = time.time()
@@ -212,26 +211,6 @@ class Scheduler:
                 }
                 self.tasks.transition(
                     t["id"], TaskState.READY, reason="children finished", checkpoint=cp, pending_job={"kind": "step"}
-                )
-        elif "awaiting_approval" in cp:
-            with self.db.read() as s:
-                ap = s.get(Approval, cp["awaiting_approval"]).to_dict()
-            if ap["status"] == "pending":
-                return
-            cp.pop("awaiting_approval")
-            if ap["status"] == "approved":
-                job = ap["action"] | {"approval_id": ap["id"]}
-                self.tasks.transition(
-                    t["id"], TaskState.READY, reason=f"approval {ap['id']} granted", checkpoint=cp, pending_job=job
-                )
-            else:
-                cp["last"] = {"kind": "exec", "denied": f"human denied approval {ap['id']}"}
-                self.tasks.transition(
-                    t["id"],
-                    TaskState.READY,
-                    reason=f"approval {ap['id']} denied",
-                    checkpoint=cp,
-                    pending_job={"kind": "step"},
                 )
 
     # -- selection ------------------------------------------------------------

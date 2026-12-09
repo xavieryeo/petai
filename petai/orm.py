@@ -66,12 +66,6 @@ class Base(DeclarativeBase):
         raise ValueError(message)
 
 
-class Meta(Base):
-    __tablename__ = "meta"
-    key: Mapped[str] = mapped_column(Text, primary_key=True)
-    value: Mapped[str] = mapped_column(Text)
-
-
 class Counter(Base):
     __tablename__ = "counters"
     prefix: Mapped[str] = mapped_column(Text, primary_key=True)
@@ -84,6 +78,7 @@ class Engagement(Base):
     name: Mapped[str] = mapped_column(Text)
     scope_json: Mapped[str] = mapped_column(Text)
     created_at: Mapped[float] = mapped_column(REAL)
+    archived_at: Mapped[float | None] = mapped_column(REAL)  # set by `engagement delete`; NULL is active
 
 
 class Target(Base):
@@ -151,19 +146,6 @@ class Execution(Base):
     stdout_artifact: Mapped[str | None] = mapped_column(Text)
     stderr_artifact: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[float] = mapped_column(REAL)
-
-
-class Approval(Base):
-    __tablename__ = "approvals"
-    id: Mapped[str] = mapped_column(Text, primary_key=True)
-    task_id: Mapped[str] = mapped_column(Text, ForeignKey("tasks.id"))
-    engagement_id: Mapped[str] = mapped_column(Text)
-    action: Mapped[dict[str, Any]] = mapped_column(JSONText())  # the gated ExecJob
-    reason: Mapped[str] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(Text)  # pending|approved|denied
-    decided_by: Mapped[str | None] = mapped_column(Text)
-    decided_at: Mapped[float | None] = mapped_column(REAL)
     created_at: Mapped[float] = mapped_column(REAL)
 
 

@@ -14,7 +14,7 @@ class TaskState(StrEnum):
     PENDING = "pending"  # dependencies not yet satisfied
     READY = "ready"  # has a pending job, eligible for dispatch
     RUNNING = "running"  # a job is leased to a worker
-    WAITING = "waiting"  # waiting on children or human approval
+    WAITING = "waiting"  # waiting on children
     COMPLETED = "completed"
     FAILED = "failed"
     BLOCKED = "blocked"  # a dependency failed / was cancelled
@@ -97,7 +97,6 @@ class ExecJob(BaseModel):
     purpose: str
     timeout_s: float = 300
     idempotent: bool = False
-    approval_id: str | None = None  # set once a human approved it
 
 
 Job = StepJob | ReasonJob | ExecJob

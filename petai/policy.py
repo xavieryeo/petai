@@ -1,7 +1,8 @@
-"""Policy engine: authorised scope and human approval gates.
+"""Policy engine: authorised scope.
 
 Independent of the scheduler and of models. Every external action is checked
-here before a process slot is even requested; denials are journalled.
+here before a process slot is even requested; denials are journalled. Any
+installed program may run; the scope limits which hosts it may name.
 """
 
 from __future__ import annotations
@@ -24,17 +25,10 @@ class Scope(BaseModel):
     # Hosts in scope: IPs, CIDRs or hostname globs (e.g. "*.lab.example").
     include: list[str] = Field(default_factory=list)
     exclude: list[str] = Field(default_factory=list)
-    # Binaries the executor may run (basename).
-    allowed_tools: list[str] = Field(default_factory=list)
-    # Binaries that need explicit human approval per invocation.
-    approval_required: list[str] = Field(default_factory=list)
-    # Argument substrings that are always refused (e.g. destructive flags).
-    denied_args: list[str] = Field(default_factory=list)
 
 
 class Decision(BaseModel):
     allowed: bool
-    needs_approval: bool = False
     reason: str = ""
 
 
@@ -92,25 +86,15 @@ class PolicyEngine:
 
     # -- actions ----------------------------------------------------------
     def check_exec(self, argv: list[str], *, target_address: str | None) -> Decision:
-        s = self.scope
         if not argv:
             return Decision(allowed=False, reason="empty argv")
-        tool = argv[0].rsplit("/", 1)[-1]
-        if tool not in s.allowed_tools:
-            return Decision(allowed=False, reason=f"tool {tool!r} not in allowed_tools")
         if shutil.which(argv[0]) is None:
             return Decision(allowed=False, reason=f"tool {argv[0]!r} not installed")
-        joined = " ".join(argv)
-        for bad in s.denied_args:
-            if bad in joined:
-                return Decision(allowed=False, reason=f"denied argument {bad!r}")
         if target_address and not self.host_in_scope(target_address):
             return Decision(allowed=False, reason=f"target {target_address} out of scope")
         for host in self.hosts_in_argv(argv):
             if not self.host_in_scope(host):
                 return Decision(allowed=False, reason=f"argument host {host} out of scope")
-        if tool in s.approval_required:
-            return Decision(allowed=True, needs_approval=True, reason=f"{tool} requires approval")
         return Decision(allowed=True)
 
     def describe(self) -> dict[str, Any]:

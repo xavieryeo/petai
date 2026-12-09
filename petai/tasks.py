@@ -13,6 +13,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.dialects.sqlite import insert
 
 from .db import Database
+from .engagements import EngagementArchived
 from .models import TERMINAL, TRANSITIONS, TaskSpec, TaskState, Usage
 from .orm import Edge, Engagement, Node, Target, Task
 from .policy import PolicyEngine, Scope
@@ -113,6 +114,8 @@ class TaskRegistry:
         engagement = s.get(Engagement, engagement_id)
         if engagement is None:
             raise KeyError(engagement_id)
+        if engagement.archived_at is not None:
+            raise EngagementArchived(engagement_id)
         if target_id:
             target = s.scalar(select(Target).where(Target.id == target_id, Target.engagement_id == engagement_id))
             if target is None or not PolicyEngine(Scope.model_validate_json(engagement.scope_json)).host_in_scope(

@@ -10,7 +10,6 @@ import sys
 import time
 from pathlib import Path
 
-from .approvals import ApprovalService
 from .artifacts import ArtifactStore
 from .bootstrap import build_scheduler
 from .db import Database, SchemaError
@@ -18,6 +17,7 @@ from .engagements import (
     EngagementFile,
     EngagementFileError,
     EngagementService,
+    EngagementStateError,
     load_engagement_file,
     write_engagement_template,
 )
@@ -25,7 +25,7 @@ from .knowledge import KnowledgeBase
 from .models import Budget, TaskSpec
 from .observe import explain, export_obsidian, metrics
 from .provider_state import ProviderStateStore
-from .run_lock import SchedulerLocked, WorkspaceMoved
+from .run_lock import SchedulerLocked, WorkspaceMoved, workspace_lock
 from .tasks import TaskRegistry
 from .workspace import initialize_workspace, open_workspace
 
@@ -70,11 +70,8 @@ class UsageError(Exception):
 # Commands open the database read-only unless the action writes, so a new
 # action that writes fails loudly instead of quietly gaining write access.
 def cmd_engagement(args):
-    if args.mode == "new" and args.action != "create":
-        message = "`new` only goes with create: petai engagement create new --file FILE"
-        raise UsageError(message)
     match args.action:
-        case "create" if args.mode == "new":
+        case "template":
             _write_engagement_template(args)
         case "create":
             _create_engagement(args)
@@ -84,17 +81,21 @@ def cmd_engagement(args):
             _update_engagement(args)
         case "list":
             _list_engagements(args)
+        case "delete":
+            _delete_engagement(args)
+        case "restore":
+            _restore_engagement(args)
         case _:
             raise NotImplementedError(args.action)
 
 
-CREATE_NEW_HINT = "For a commented template to edit, run `petai engagement create new --file FILE`."
+TEMPLATE_HINT = "For a commented template to edit, run `petai engagement template --file FILE`."
 
 
 def _write_engagement_template(args):
-    """`create new`: write a template to edit; needs no workspace and opens no database."""
+    """Write a template to edit; needs no workspace and opens no database."""
     if not args.file:
-        message = "engagement create new requires --file FILE (where to write the template)"
+        message = "engagement template requires --file FILE (where to write the template)"
         raise UsageError(message)
     write_engagement_template(args.file)
     print(f"wrote {args.file}; edit it, then run `petai engagement create --file {args.file}`")
@@ -105,7 +106,7 @@ def _create_engagement(args):
         engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
     except (UsageError, EngagementFileError) as exc:
         # Every problem with the file gets the same way forward.
-        message = f"{exc}\n{CREATE_NEW_HINT}"
+        message = f"{exc}\n{TEMPLATE_HINT}"
         raise type(exc)(message) from exc
     with open_workspace(_home(args)) as ws:
         _print_id(EngagementService(ws.db).create_engagement(engagement.name, engagement.scope))
@@ -136,7 +137,42 @@ def _engagement_file(args) -> EngagementFile:
 
 def _list_engagements(args):
     with open_workspace(_home(args), read_only=True) as ws:
-        _print_json(EngagementService(ws.db).list())
+        _print_json(EngagementService(ws.db).list(include_archived=args.archived))
+
+
+def _named_engagement(args) -> str:
+    """Deleting and restoring never fall back to the latest engagement: -e is required."""
+    if not args.engagement:
+        message = f"engagement {args.action} requires -e ENGAGEMENT; it never defaults to the latest engagement"
+        raise UsageError(message)
+    return args.engagement
+
+
+def _delete_engagement(args):
+    """Archive an engagement, or with --purge remove it and its data; only with --yes."""
+    eid = _named_engagement(args)
+    home = _home(args)
+    with open_workspace(home) as ws, workspace_lock(home):  # no scheduler may run meanwhile
+        engagements = EngagementService(ws.db)
+        _engagement(ws.db, args)  # exits for an unknown engagement
+        if not args.yes:
+            action = "purge" if args.purge else "archive"
+            _print_json({"engagement": engagements.get(eid), "action": action, "contents": engagements.contents(eid)})
+            engagements.check_deletable(eid, purge=args.purge)
+            print(f"nothing changed; add --yes to {action} {eid}", file=sys.stderr)
+            sys.exit(1)
+        if args.purge:
+            removed = engagements.purge(eid, artifacts=ArtifactStore(ws.db, ws.home / "artifacts"))
+            _print_json({"purged": eid, "removed": removed})
+        else:
+            _print_json(engagements.archive(eid))
+
+
+def _restore_engagement(args):
+    eid = _named_engagement(args)
+    with open_workspace(_home(args)) as ws:
+        _engagement(ws.db, args)
+        _print_json(EngagementService(ws.db).restore(eid))
 
 
 def cmd_target(args):
@@ -191,18 +227,6 @@ async def run_workspace(args):
 
 def cmd_run(args):
     _print_json(asyncio.run(run_workspace(args)))
-
-
-def cmd_approvals(args):
-    with open_workspace(_home(args), read_only=args.action not in {"approve", "deny"}) as ws:
-        approvals = ApprovalService(ws.db)
-        if args.action == "list":
-            _print_json(approvals.pending())
-        else:
-            approvals.decide_approval(
-                args.id, args.action == "approve", actor=args.actor or os.environ.get("USER", "human")
-            )
-            print(f"{args.id} {args.action}d")
 
 
 def cmd_obs(args):
@@ -299,14 +323,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init").set_defaults(fn=cmd_init)
 
     e = sub.add_parser("engagement")
-    e.add_argument("action", choices=["create", "list", "show", "update"])
-    e.add_argument(
-        "mode",
-        nargs="?",
-        choices=["new"],
-        help="create new: write a template to edit instead of creating an engagement",
-    )
-    e.add_argument("--file", help="TOML engagement file: name and [scope] (create new writes a template to edit)")
+    e.add_argument("action", choices=["template", "create", "list", "show", "update", "delete", "restore"])
+    e.add_argument("--file", help="TOML engagement file: name and [scope] (template writes one to edit)")
+    e.add_argument("--archived", action="store_true", help="list: include archived engagements")
+    e.add_argument("--purge", action="store_true", help="delete: remove the engagement and its data, not archive it")
+    e.add_argument("--yes", action="store_true", help="delete: do it; without --yes, only show what would change")
     e.set_defaults(fn=cmd_engagement)
 
     t = sub.add_parser("target")
@@ -341,12 +362,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="reclaim running tasks whose leases have not expired; only after confirming the old scheduler stopped",
     )
     r.set_defaults(fn=cmd_run)
-
-    a = sub.add_parser("approvals")
-    a.add_argument("action", choices=["list", "approve", "deny"])
-    a.add_argument("id", nargs="?")
-    a.add_argument("--actor")
-    a.set_defaults(fn=cmd_approvals)
 
     o = sub.add_parser("obs")
     o.add_argument("action", choices=["list", "show", "review", "validate", "reject"])
@@ -384,7 +399,14 @@ def main(argv: list[str] | None = None) -> None:
         args.fn(args)
     except UsageError as exc:
         p.error(str(exc))
-    except (FileNotFoundError, SchemaError, SchedulerLocked, WorkspaceMoved, EngagementFileError) as exc:
+    except (
+        FileNotFoundError,
+        SchemaError,
+        SchedulerLocked,
+        WorkspaceMoved,
+        EngagementFileError,
+        EngagementStateError,
+    ) as exc:
         p.exit(1, f"{exc}\n")
 
 
