@@ -27,6 +27,8 @@ include = ["petai*"]
 [tool.setuptools.package-data]
 # Alembic loads revisions as files, so they ship as package data.
 "petai.migrations" = ["script.py.mako", "versions/*.py"]
+# `petai engagement init` writes this template, so it ships with the package.
+"petai" = ["templates/*.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

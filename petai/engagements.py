@@ -2,6 +2,7 @@
 
 import time
 import tomllib
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -31,13 +32,31 @@ class EngagementFileError(ValueError):
     """An engagement file that cannot be read or is not a valid engagement."""
 
 
+def engagement_template() -> str:
+    """The commented starting point that `petai engagement init` writes."""
+    return files("petai").joinpath("templates", "engagement.toml").read_text()
+
+
+def write_engagement_template(path: str | Path) -> None:
+    path = Path(path)
+    try:
+        with path.open("x") as f:  # never overwrite: the file may hold a real engagement
+            f.write(engagement_template())
+    except FileExistsError as exc:
+        message = f"{path} already exists; choose another file name"
+        raise EngagementFileError(message) from exc
+    except OSError as exc:
+        message = f"cannot write engagement file {path}: {exc.strerror or exc}"
+        raise EngagementFileError(message) from exc
+
+
 def load_engagement_file(path: str | Path) -> EngagementFile:
     path = Path(path)
     if path.suffix.lower() == ".json":
-        message = f"{path}: engagement files are TOML now; see examples/engagement.toml"
+        message = f"{path}: engagement files are TOML now; `petai engagement init --file FILE` writes one to edit"
         raise EngagementFileError(message)
     try:
-        return EngagementFile.model_validate(tomllib.loads(path.read_text()))
+        engagement = _parse_engagement(path.read_text())
     except OSError as exc:
         message = f"cannot read engagement file {path}: {exc.strerror or exc}"
         raise EngagementFileError(message) from exc
@@ -47,6 +66,16 @@ def load_engagement_file(path: str | Path) -> EngagementFile:
     except ValidationError as exc:
         message = f"engagement file {path} is not a valid engagement:\n{exc}"
         raise EngagementFileError(message) from exc
+    # Compare what the file means, not its bytes: comments, spacing and key order
+    # do not make the template's placeholder engagement any less of a placeholder.
+    if engagement.model_dump() == _parse_engagement(engagement_template()).model_dump():
+        message = f"{path} is the unedited template from `petai engagement init`; set its name and [scope] first"
+        raise EngagementFileError(message)
+    return engagement
+
+
+def _parse_engagement(text: str) -> EngagementFile:
+    return EngagementFile.model_validate(tomllib.loads(text))
 
 
 class EngagementService:
