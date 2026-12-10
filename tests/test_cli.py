@@ -232,11 +232,11 @@ def test_unedited_template_is_refused(workspace, tmp_path, capsys, action, varia
 
 def test_any_real_change_to_the_template_is_accepted(workspace, tmp_path, capsys):
     path = tmp_path / "acme.toml"
-    path.write_text(engagement_template().replace('"192.0.2.1"', '"192.0.2.9"'))
+    path.write_text(engagement_template().replace('"192.168.3.0/24"', '"192.168.4.0/24"'))
     cli.main(["--home", str(workspace), "engagement", "create", "--file", str(path)])
     cli.main(["--home", str(workspace), "engagement", "show"])
     shown = json.loads(capsys.readouterr().out.split("\n", 1)[1])
-    assert shown["scope"]["exclude"] == ["192.0.2.9"]
+    assert "192.168.4.0/24" in shown["scope"]["include"]
 
 
 def test_updating_an_unknown_engagement_writes_nothing(workspace):

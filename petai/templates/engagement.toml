@@ -6,12 +6,18 @@
 # 3. After later edits: petai engagement update --file THIS_FILE
 #
 # PETAI stores the engagement in the workspace database and journals every change.
-# The placeholder addresses are reserved for documentation and reach no real host.
+# Anything not under `include` is out of scope, and `exclude` always wins over `include`.
 
-name = "my-engagement"
+name = "acme-internal-2026q4"
 
 [scope]
 # Hosts in scope: IP addresses, CIDR ranges or hostname globs.
-include = ["192.0.2.0/24", "*.example.com"]
-# Hosts never to touch, even inside an included range.
-exclude = ["192.0.2.1"]
+include = [
+  "192.168.1.0/24",   # DMZ
+  "192.168.2.0/24",   # intranet
+  "192.168.3.0/24",   # intranet
+]
+# Hosts never to touch, even if a wider include would cover them.
+exclude = [
+  "192.168.254.0/24", # our own testing network
+]
