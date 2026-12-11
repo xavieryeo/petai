@@ -340,6 +340,43 @@ async def report_draft(ctx: StepContext):
 # ---------------------------------------------------------------------------
 
 
+def _extract_critical_path(data: dict[str, Any]) -> list[str]:
+    """Walk the prompted_by DAG backward from the last execution to find the causal chain.
+
+    Returns an ordered list of execution IDs that form the critical path — the
+    steps that actually led to the goal.  Dead ends (executions not in the chain)
+    are excluded.  Fully deterministic: graph traversal, no model.
+    """
+    execs = data["executions"]
+    if not execs:
+        return []
+
+    prompted_by = data["prompted_by"]  # exec_id -> [obs/exec ids]
+    obs_to_exec = data.get("obs_to_exec", {})  # obs_id -> exec_id that produced evidence
+    exec_ids = {e["id"] for e in execs}
+
+    # Walk backward from the last execution
+    on_path: set[str] = set()
+    stack = [execs[-1]["id"]]
+    while stack:
+        node = stack.pop()
+        if node in on_path:
+            continue
+        if node in exec_ids:
+            on_path.add(node)
+        refs = prompted_by.get(node, [])
+        for ref in refs:
+            if ref in exec_ids:
+                # Direct execution reference
+                stack.append(ref)
+            elif ref in obs_to_exec:
+                # Observation — trace back to the execution that produced it
+                stack.append(obs_to_exec[ref])
+
+    # Return in chronological order
+    return [e["id"] for e in execs if e["id"] in on_path]
+
+
 def _render_trail(data: dict[str, Any]) -> str:
     """Render a deterministic decision-trail report from structured execution data.
 
@@ -423,12 +460,101 @@ def _render_trail(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_path(data: dict[str, Any], path_ids: list[str]) -> str:
+    """Render only the critical-path executions: the causal chain from first step to goal.
+
+    Same format as _render_trail but includes only steps on the path and numbers
+    them sequentially.  Dead ends are excluded.
+    """
+    if not path_ids:
+        return "# Attack path\n\nNo causal chain found."
+
+    execs = data["executions"]
+    prompted_by = data["prompted_by"]
+    obs_map = data["observations"]
+    outputs = data["outputs"]
+    targets = data["targets"]
+
+    # Index executions by ID for quick lookup
+    exec_by_id = {e["id"]: e for e in execs}
+    path_execs = [exec_by_id[eid] for eid in path_ids if eid in exec_by_id]
+
+    lines = ["# Attack path\n"]
+    # Chain summary: step numbers with arrows
+    chain = " → ".join(f"`{e['id']}`" for e in path_execs)
+    lines.append(f"**Chain:** {chain}\n")
+
+    for step, e in enumerate(path_execs, 1):
+        ex_id = e["id"]
+        argv = e.get("argv", [])
+        cmd = " ".join(argv) if argv else "(no command)"
+        status = e.get("status", "?")
+        exit_code = e.get("exit_code")
+        purpose = e.get("purpose", "")
+        because = e.get("because", "")
+        target_id = e.get("target_id")
+
+        target_label = ""
+        if target_id and target_id in targets:
+            t = targets[target_id]
+            target_label = f" on {t.get('name', target_id)} (`{t.get('address', '?')}`)"
+
+        lines.append(f"### Step {step}: `{ex_id}`{target_label}\n")
+
+        if purpose:
+            lines.append(f"**Purpose:** {purpose}\n")
+
+        if because:
+            lines.append(f"**Because:** {because}\n")
+
+        refs = prompted_by.get(ex_id, [])
+        if refs:
+            ref_parts = []
+            for ref in refs:
+                if ref in obs_map:
+                    obs = obs_map[ref]
+                    ref_parts.append(f"- `{ref}` — {obs['statement']}")
+                else:
+                    ref_parts.append(f"- `{ref}`")
+            lines.append("**Prompted by:**\n" + "\n".join(ref_parts) + "\n")
+
+        lines.append(f"**Command:**\n```\n{cmd}\n```\n")
+        lines.append(f"**Status:** {status}")
+        if exit_code is not None:
+            lines[-1] += f" (exit {exit_code})"
+        lines.append("")
+
+        out = outputs.get(ex_id, {})
+        if out.get("stdout"):
+            lines.append("**stdout:**\n```\n" + out["stdout"].rstrip() + "\n```\n")
+        if out.get("stderr"):
+            lines.append("**stderr:**\n```\n" + out["stderr"].rstrip() + "\n```\n")
+
+        lines.append("---\n")
+
+    return "\n".join(lines)
+
+
 @handler("report.trail")
 async def report_trail(ctx: StepContext):
-    """Deterministic decision-trail report: every execution, its reasoning, and full output."""
+    """Deterministic decision-trail report: critical path first, then full trail."""
     data = ctx.trail_data()
-    body = _render_trail(data)
-    # Reference all findings from the knowledge base, same as report.draft
+    path_ids = _extract_critical_path(data)
+    total = len(data["executions"])
+    sections = []
+    # Critical path — the causal chain (noise removed)
+    if path_ids:
+        sections.append(_render_path(data, path_ids))
+        if len(path_ids) < total:
+            sections.append(f"\n*{len(path_ids)} of {total} steps on the critical path; "
+                            f"{total - len(path_ids)} dead-end steps omitted above.*\n")
+    # Full trail — everything, for completeness
+    sections.append(_render_trail(data))
+    body = "\n\n".join(sections)
     findings = ctx.observations.query(kind="finding", statuses=("validated", "observed", "candidate"))
     art = ctx.write_report(body, [f["id"] for f in findings], model_output=False)
-    return Done({"report_artifact": art, "executions": len(data["executions"])})
+    return Done({
+        "report_artifact": art,
+        "executions": total,
+        "critical_path": len(path_ids),
+    })

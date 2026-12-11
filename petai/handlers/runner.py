@@ -144,6 +144,34 @@ class HandlerRunner:
                 obs_map = {}
                 for obs in s.scalars(select(Observation).where(Observation.id.in_(all_obs_ids))):
                     obs_map[obs.id] = {"id": obs.id, "statement": obs.statement, "kind": obs.kind}
+                # Reverse lookup: observation -> execution that produced evidence for it.
+                # Chain: EXEC --produced--> ART --supports--> OBS
+                obs_to_exec: dict[str, str] = {}
+                if all_obs_ids:
+                    # ART --supports--> OBS  =>  for each OBS find its ART
+                    art_obs = {}
+                    for row in s.execute(
+                        select(Edge.source_id, Edge.destination_id).where(
+                            Edge.destination_id.in_(all_obs_ids),
+                            Edge.relationship == "supports",
+                        )
+                    ):
+                        art_obs[row[1]] = row[0]  # obs -> art
+                    # EXEC --produced--> ART  =>  for each ART find its EXEC
+                    art_ids = set(art_obs.values())
+                    if art_ids:
+                        for row in s.execute(
+                            select(Edge.source_id, Edge.destination_id).where(
+                                Edge.destination_id.in_(art_ids),
+                                Edge.relationship == "produced",
+                            )
+                        ):
+                            art_id = row[1]
+                            exec_id = row[0]
+                            # Map through: obs -> art -> exec
+                            for obs_id, a_id in art_obs.items():
+                                if a_id == art_id:
+                                    obs_to_exec[obs_id] = exec_id
             # Read output text for each execution's artifacts
             outputs: dict[str, dict[str, str]] = {}
             for e in execs:
@@ -171,6 +199,7 @@ class HandlerRunner:
                 "executions": execs,
                 "prompted_by": edges,
                 "observations": obs_map,
+                "obs_to_exec": obs_to_exec,
                 "outputs": outputs,
                 "targets": targets,
             }

@@ -8,7 +8,7 @@ import time
 from conftest import make_case, scope
 
 from petai.handlers import REGISTRY, Done
-from petai.handlers.builtin import _render_trail, _validate_refs
+from petai.handlers.builtin import _extract_critical_path, _render_path, _render_trail, _validate_refs
 from petai.handlers.runner import HandlerRunner
 from petai.models import ExecJob, TaskSpec
 from petai.orm import Execution
@@ -310,11 +310,128 @@ def test_report_trail_produces_artifact(tmp_path):
     assert isinstance(result.outcome, Done)
     art_id = result.outcome.result["report_artifact"]
     assert result.outcome.result["executions"] == 1
+    assert result.outcome.result["critical_path"] == 1
     md = case.artifacts.read_text(art_id)
     assert "nmap showed port 80 open" in md
     assert "/api/chat" in md
     assert "/api/admin" in md
     assert "feroxbuster" in md
+    assert "# Attack path" in md
+    assert "# Decision trail" in md
+
+
+# ---------------------------------------------------------------------------
+# critical-path extractor
+# ---------------------------------------------------------------------------
+
+
+def test_critical_path_empty():
+    data = {"executions": [], "prompted_by": {}, "obs_to_exec": {}}
+    assert _extract_critical_path(data) == []
+
+
+def test_critical_path_single_exec():
+    """A single execution is its own critical path."""
+    data = {
+        "executions": [{"id": "EXEC-0001"}],
+        "prompted_by": {},
+        "obs_to_exec": {},
+    }
+    assert _extract_critical_path(data) == ["EXEC-0001"]
+
+
+def test_critical_path_linear_chain():
+    """A -> B -> C: prompted_by links from C back to A. All three on path."""
+    data = {
+        "executions": [
+            {"id": "EXEC-A"},
+            {"id": "EXEC-B"},
+            {"id": "EXEC-C"},
+        ],
+        "prompted_by": {
+            "EXEC-B": ["EXEC-A"],
+            "EXEC-C": ["EXEC-B"],
+        },
+        "obs_to_exec": {},
+    }
+    assert _extract_critical_path(data) == ["EXEC-A", "EXEC-B", "EXEC-C"]
+
+
+def test_critical_path_excludes_dead_end():
+    """A -> B -> C, but D is a dead end (not prompted by anything on the path)."""
+    data = {
+        "executions": [
+            {"id": "EXEC-A"},
+            {"id": "EXEC-B"},
+            {"id": "EXEC-D"},  # dead end
+            {"id": "EXEC-C"},
+        ],
+        "prompted_by": {
+            "EXEC-B": ["EXEC-A"],
+            "EXEC-C": ["EXEC-B"],
+            # EXEC-D has no prompted_by, and nothing prompts it
+        },
+        "obs_to_exec": {},
+    }
+    path = _extract_critical_path(data)
+    assert "EXEC-D" not in path
+    assert path == ["EXEC-A", "EXEC-B", "EXEC-C"]
+
+
+def test_critical_path_via_observation():
+    """A produces OBS-X, B was prompted_by OBS-X. obs_to_exec bridges the gap."""
+    data = {
+        "executions": [
+            {"id": "EXEC-A"},
+            {"id": "EXEC-B"},
+        ],
+        "prompted_by": {
+            "EXEC-B": ["OBS-001"],
+        },
+        "obs_to_exec": {"OBS-001": "EXEC-A"},
+    }
+    assert _extract_critical_path(data) == ["EXEC-A", "EXEC-B"]
+
+
+def test_critical_path_with_dead_end_via_observation():
+    """A produces OBS-X, C prompted by OBS-X. B is a dead end."""
+    data = {
+        "executions": [
+            {"id": "EXEC-A"},
+            {"id": "EXEC-B"},  # dead end — no one references it
+            {"id": "EXEC-C"},
+        ],
+        "prompted_by": {
+            "EXEC-C": ["OBS-001"],
+        },
+        "obs_to_exec": {"OBS-001": "EXEC-A"},
+    }
+    path = _extract_critical_path(data)
+    assert path == ["EXEC-A", "EXEC-C"]
+    assert "EXEC-B" not in path
+
+
+def test_render_path_shows_chain_and_steps():
+    data = {
+        "executions": [
+            {"id": "EXEC-A", "argv": ["nmap", "10.0.0.1"], "purpose": "port scan",
+             "because": None, "status": "completed", "exit_code": 0, "target_id": None},
+            {"id": "EXEC-B", "argv": ["curl", "http://10.0.0.1"], "purpose": "fetch page",
+             "because": "nmap found port 80", "status": "completed", "exit_code": 0,
+             "target_id": None},
+        ],
+        "prompted_by": {"EXEC-B": ["EXEC-A"]},
+        "observations": {},
+        "obs_to_exec": {},
+        "outputs": {},
+        "targets": {},
+    }
+    md = _render_path(data, ["EXEC-A", "EXEC-B"])
+    assert "# Attack path" in md
+    assert "`EXEC-A` → `EXEC-B`" in md
+    assert "nmap found port 80" in md
+    assert "Step 1" in md
+    assert "Step 2" in md
 
 
 # ---------------------------------------------------------------------------
