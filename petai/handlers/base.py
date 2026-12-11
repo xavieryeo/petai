@@ -19,6 +19,7 @@ from ..models import ExecJob, ReasonJob, TaskSpec
 class ArtifactReader(Protocol):
     def read_text(self, artifact_id: str) -> str: ...
     def excerpt(self, artifact_id: str, selector: dict) -> str: ...
+    def node_exists(self, node_id: str) -> bool: ...
 
 
 class Observations(Protocol):
@@ -32,6 +33,10 @@ class Observations(Protocol):
 
 class ReportWriter(Protocol):
     def __call__(self, body: str, findings: list[str], *, model_output: bool) -> str: ...
+
+
+class TrailData(Protocol):
+    def __call__(self) -> dict: ...
 
 
 @dataclass
@@ -64,6 +69,7 @@ class StepContext:
     observations: Observations
     children: Callable[[TaskSpec], str]
     write_report: ReportWriter
+    trail_data: TrailData
 
     @property
     def params(self) -> dict[str, Any]:

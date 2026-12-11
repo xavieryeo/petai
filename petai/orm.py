@@ -137,6 +137,7 @@ class Execution(Base):
     target_id: Mapped[str | None] = mapped_column(Text)
     argv: Mapped[list[str]] = mapped_column(JSONText())
     purpose: Mapped[str] = mapped_column(Text)
+    because: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text)  # requested|running|completed|failed|killed|denied|orphaned
     pid: Mapped[int | None] = mapped_column(Integer)
     exit_code: Mapped[int | None] = mapped_column(Integer)

@@ -44,7 +44,7 @@ def test_a_workspace_with_several_engagements_is_refused_unchanged(tmp_path):
 
 def test_a_single_engagement_upgrades_even_if_it_was_archived(tmp_path):
     _at_revision_0001(tmp_path, [("ENG-0001", 5.0)])
-    with pytest.raises(SchemaError, match="expected 0002"), open_workspace(tmp_path):
+    with pytest.raises(SchemaError, match="expected 0003"), open_workspace(tmp_path):
         pytest.fail("workspace at 0001 opened without migrating")
     initialize_workspace(tmp_path)
     with open_workspace(tmp_path, read_only=True) as ws:

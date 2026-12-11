@@ -4,6 +4,7 @@ recon.port_scan   Run nmap, parse XML in Python, record services, spawn triage.
 agent.investigate Model-driven loop: reason -> propose action -> policy -> exec -> reason ...
 review.finding    Evidence review in a fresh Claude invocation.
 report.draft      Evidence-backed report from validated knowledge.
+report.trail      Deterministic decision trail: every execution with reasoning and full output.
 """
 
 from __future__ import annotations
@@ -141,6 +142,15 @@ INVESTIGATE_SCHEMA: dict[str, Any] = {
                 "type": {"type": "string", "enum": ["exec", "spawn", "done"]},
                 "argv": {"type": "array", "items": {"type": "string"}},
                 "purpose": {"type": "string"},
+                "because": {
+                    "type": "string",
+                    "description": "One-sentence rationale: why this command, now.",
+                },
+                "prompted_by": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "IDs of observations or executions that prompted this action.",
+                },
                 "objectives": {"type": "array", "items": {"type": "string"}},
                 "summary": {"type": "string"},
             },
@@ -153,6 +163,9 @@ INVESTIGATE_INSTRUCTION = """Work towards the task objective.
    (cite artifact_id and [first_line, last_line]). Use kind "finding" only for security-relevant issues.
 2. Choose ONE next_action:
    - "exec": a single command as argv (no shell), naming only hosts in scope.
+     REQUIRED for exec: "because" (one sentence: why this command, right now)
+     and "prompted_by" (list of OBS/EXEC IDs whose results led to this action;
+     empty only for the very first action when nothing precedes it).
      To use a credential from available_secrets, put ${secret:NAME} in an argv
      item (e.g. "elastic:${secret:elk_pass}"); its value is filled in at run
      time and is never shown to you. A host-bound secret only works in a command
@@ -160,6 +173,11 @@ INVESTIGATE_INSTRUCTION = """Work towards the task objective.
    - "spawn": list narrower sub-objectives for separate tasks (only if genuinely independent).
    - "done": the objective is met or cannot be advanced; give a short summary.
 Prefer the least intrusive action that answers the question. Do not repeat a command already in recent_executions."""
+
+
+def _validate_refs(ctx: StepContext, refs: list[str]) -> list[str]:
+    """Return IDs that do not exist as nodes in this engagement."""
+    return [r for r in refs if not ctx.artifacts.node_exists(r)]
 
 
 @handler("agent.investigate")
@@ -189,11 +207,19 @@ async def investigate(ctx: StepContext):
         action = out.get("next_action", {})
         kind = action.get("type")
         if kind == "exec" and action.get("argv"):
-            return ExecJob(
-                argv=[str(a) for a in action["argv"]],
-                purpose=action.get("purpose", "")[:300],
-                timeout_s=ctx.params.get("timeout_s", 300),
-            )
+            # Validate prompted_by IDs are real nodes in this engagement.
+            prompted_by = [str(ref) for ref in action.get("prompted_by", [])]
+            bad_refs = _validate_refs(ctx, prompted_by)
+            if bad_refs:
+                feedback["invalid_prompted_by"] = bad_refs
+            else:
+                return ExecJob(
+                    argv=[str(a) for a in action["argv"]],
+                    purpose=action.get("purpose", "")[:300],
+                    because=action.get("because", "")[:300] or None,
+                    prompted_by=prompted_by,
+                    timeout_s=ctx.params.get("timeout_s", 300),
+                )
         if kind == "spawn" and action.get("objectives"):
             if ctx.task["depth"] >= ctx.params.get("max_depth", 2):
                 feedback["spawn_refused"] = "maximum task depth reached; continue yourself or finish"
@@ -307,3 +333,102 @@ async def report_draft(ctx: StepContext):
         )
     art = ctx.write_report(body, [f["id"] for f in findings], model_output=bool(ctx.last))
     return Done({"report_artifact": art, "findings": len(findings)})
+
+
+# ---------------------------------------------------------------------------
+# report.trail (deterministic decision trail)
+# ---------------------------------------------------------------------------
+
+
+def _render_trail(data: dict[str, Any]) -> str:
+    """Render a deterministic decision-trail report from structured execution data.
+
+    Groups executions by target, renders each chronologically with the agent's
+    recorded reasoning (because), prompted-by links, command, and full output.
+    No model is involved: the report is a view over the provenance graph.
+    """
+    execs = data["executions"]
+    prompted_by = data["prompted_by"]
+    obs_map = data["observations"]
+    outputs = data["outputs"]
+    targets = data["targets"]
+
+    if not execs:
+        return "# Decision trail\n\nNo executions recorded."
+
+    # Group by target (None-target goes under "Engagement")
+    grouped: dict[str | None, list[dict]] = {}
+    for e in execs:
+        grouped.setdefault(e.get("target_id"), []).append(e)
+
+    lines = ["# Decision trail\n"]
+    step = 0
+
+    for target_id, group in grouped.items():
+        if target_id and target_id in targets:
+            t = targets[target_id]
+            lines.append(f"## {t.get('name', target_id)} (`{t.get('address', '?')}`)\n")
+        elif target_id:
+            lines.append(f"## Target {target_id}\n")
+        else:
+            lines.append("## Engagement-level\n")
+
+        for e in group:
+            step += 1
+            ex_id = e["id"]
+            argv = e.get("argv", [])
+            # Reconstruct the command line from argv (placeholders, not values).
+            cmd = " ".join(argv) if argv else "(no command)"
+            status = e.get("status", "?")
+            exit_code = e.get("exit_code")
+            purpose = e.get("purpose", "")
+            because = e.get("because", "")
+
+            lines.append(f"### Step {step}: `{ex_id}`\n")
+
+            if purpose:
+                lines.append(f"**Purpose:** {purpose}\n")
+
+            if because:
+                lines.append(f"**Because:** {because}\n")
+
+            # Prompted-by references
+            refs = prompted_by.get(ex_id, [])
+            if refs:
+                ref_parts = []
+                for ref in refs:
+                    if ref in obs_map:
+                        obs = obs_map[ref]
+                        ref_parts.append(f"- `{ref}` — {obs['statement']}")
+                    else:
+                        # Execution or other node — just cite the ID
+                        ref_parts.append(f"- `{ref}`")
+                lines.append("**Prompted by:**\n" + "\n".join(ref_parts) + "\n")
+
+            lines.append(f"**Command:**\n```\n{cmd}\n```\n")
+            lines.append(f"**Status:** {status}")
+            if exit_code is not None:
+                lines[-1] += f" (exit {exit_code})"
+            lines.append("")
+
+            # Full output
+            out = outputs.get(ex_id, {})
+            if out.get("stdout"):
+                lines.append("**stdout:**\n```\n" + out["stdout"].rstrip() + "\n```\n")
+            if out.get("stderr"):
+                lines.append("**stderr:**\n```\n" + out["stderr"].rstrip() + "\n```\n")
+
+            lines.append("---\n")
+
+    return "\n".join(lines)
+
+
+@handler("report.trail")
+async def report_trail(ctx: StepContext):
+    """Deterministic decision-trail report: every execution, its reasoning, and full output."""
+    data = ctx.trail_data()
+    body = _render_trail(data)
+    # Reference all findings from the knowledge base, same as report.draft
+    findings = ctx.observations.query(kind="finding", statuses=("validated", "observed", "candidate"))
+    art = ctx.write_report(body, [f["id"] for f in findings], model_output=False)
+    return Done({"report_artifact": art, "executions": len(data["executions"])})

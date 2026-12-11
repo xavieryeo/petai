@@ -3,10 +3,13 @@
 from copy import deepcopy
 from dataclasses import dataclass
 
+from sqlalchemy import select
+
 from ..artifacts import ArtifactStore, EvidenceError
 from ..db import Database
 from ..engagements import EngagementService
 from ..knowledge import KnowledgeBase
+from ..orm import Edge, Execution, Observation
 from ..tasks import TaskRegistry
 from .base import REGISTRY, StepContext, StepOutcome
 
@@ -27,6 +30,10 @@ class _Artifacts:
     def excerpt(self, artifact_id: str, selector: dict) -> str:
         self._check(artifact_id)
         return self._store.excerpt(artifact_id, selector)
+
+    def node_exists(self, node_id: str) -> bool:
+        node = self._store.node(node_id)
+        return node is not None and node["engagement_id"] == self._engagement_id
 
 
 class _Observations:
@@ -109,6 +116,65 @@ class HandlerRunner:
                     self._artifacts.link(art, finding, "references")
             return art
 
+        def trail_data() -> dict:
+            """Gather everything the trail report needs: executions, edges, observations, output."""
+            with self._db.read() as s:
+                execs = [
+                    e.to_dict()
+                    for e in s.scalars(
+                        select(Execution)
+                        .where(Execution.engagement_id == eid)
+                        .order_by(Execution.created_at)
+                    )
+                ]
+                # prompted_by edges for each execution
+                edges: dict[str, list[str]] = {}
+                for e in execs:
+                    rows = s.execute(
+                        select(Edge.destination_id).where(
+                            Edge.source_id == e["id"],
+                            Edge.relationship == "prompted_by",
+                        )
+                    )
+                    refs = [r[0] for r in rows]
+                    if refs:
+                        edges[e["id"]] = refs
+                # Gather observations referenced by prompted_by
+                all_obs_ids = {ref for refs in edges.values() for ref in refs if ref.startswith("OBS")}
+                obs_map = {}
+                for obs in s.scalars(select(Observation).where(Observation.id.in_(all_obs_ids))):
+                    obs_map[obs.id] = {"id": obs.id, "statement": obs.statement, "kind": obs.kind}
+            # Read output text for each execution's artifacts
+            outputs: dict[str, dict[str, str]] = {}
+            for e in execs:
+                out = {}
+                if e.get("stdout_artifact"):
+                    try:
+                        out["stdout"] = self._artifacts.read_text(e["stdout_artifact"])
+                    except (KeyError, OSError):
+                        out["stdout"] = "(artifact unreadable)"
+                if e.get("stderr_artifact"):
+                    try:
+                        out["stderr"] = self._artifacts.read_text(e["stderr_artifact"])
+                    except (KeyError, OSError):
+                        out["stderr"] = "(artifact unreadable)"
+                if out:
+                    outputs[e["id"]] = out
+            # Resolve targets
+            targets: dict[str, dict] = {}
+            target_ids = {e["target_id"] for e in execs if e.get("target_id")}
+            for tid_ref in target_ids:
+                t = EngagementService(self._db).target(tid_ref)
+                if t:
+                    targets[tid_ref] = t
+            return {
+                "executions": execs,
+                "prompted_by": edges,
+                "observations": obs_map,
+                "outputs": outputs,
+                "targets": targets,
+            }
+
         ctx = StepContext(
             task=deepcopy(task),
             checkpoint=checkpoint,
@@ -118,5 +184,6 @@ class HandlerRunner:
             observations=observations,
             children=submit,
             write_report=report,
+            trail_data=trail_data,
         )
         return StepResult(checkpoint, await fn(ctx))

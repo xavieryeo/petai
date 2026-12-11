@@ -73,6 +73,7 @@ class Executor:
         task_id, engagement_id, target_id = request.task_id, request.engagement_id, request.target_id
         job = request.job
         argv, purpose, timeout_s = job.argv, job.purpose, job.timeout_s
+        because, prompted_by = job.because, job.prompted_by
         # Splice secret values in now, after authority is revalidated and before
         # anything is recorded, so a vanished credential leaves no execution row.
         # `argv` keeps the ${secret:...} placeholders everywhere it is stored;
@@ -92,12 +93,18 @@ class Executor:
                     target_id=target_id,
                     argv=argv,
                     purpose=purpose,
+                    because=because,
                     status="requested",
                     created_at=time.time(),
                 )
             )
-            self.artifacts.add_node(ex_id, "execution", engagement_id, {"argv": argv, "purpose": purpose})
+            meta = {"argv": argv, "purpose": purpose}
+            if because:
+                meta["because"] = because
+            self.artifacts.add_node(ex_id, "execution", engagement_id, meta)
             self.artifacts.link(task_id, ex_id, "performed")
+            for ref in prompted_by:
+                self.artifacts.link(ex_id, ref, "prompted_by")
         start = time.time()
         proc = None
         cancelled = False

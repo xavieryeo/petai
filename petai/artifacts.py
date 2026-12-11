@@ -30,6 +30,7 @@ RELATIONSHIPS = {
     "targets",  # task -> target
     "references",  # report -> finding
     "performed",  # task -> execution/invocation
+    "prompted_by",  # execution -> observation/execution that caused it
 }
 
 
