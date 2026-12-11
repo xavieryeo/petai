@@ -13,6 +13,7 @@ from petai.observe import metrics
 from petai.providers import build_providers
 from petai.providers.fake import FakeProvider
 from petai.router import ModelRouter, Route
+from petai.workspace import initialize_workspace
 
 WORKLOADS = ["agent.investigate", "review.finding", "report.draft", "custom.reasoning"]
 
@@ -179,7 +180,7 @@ def test_fake_cli_overrides_shared_model(tmp_path, monkeypatch):
         return ModelResponse(text=json.dumps({"observations": [], "next_action": {"type": "done"}}))
 
     monkeypatch.setattr(FakeProvider, "invoke", invoke)
-    main(["--home", str(tmp_path), "init"])
+    initialize_workspace(tmp_path)
     rt = WorkspaceCase(tmp_path)
     eid = rt.create_engagement("test", scope())
     tid = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="Dry run"))

@@ -7,12 +7,17 @@ from petai.artifacts import EvidenceError
 from petai.handlers import REGISTRY, Done
 from petai.handlers.runner import HandlerRunner
 from petai.models import TaskSpec
+from petai.orm import Engagement
 
 
 def test_handler_capabilities_bind_identity_and_restrict_cross_engagement_access(tmp_path, monkeypatch):
     case, _ = make_case(tmp_path)
     eid = case.create_engagement("test", scope())
-    other = case.create_engagement("other", scope())
+    # A workspace holds one engagement, but handlers stay confined to theirs as defence
+    # in depth, so the test plants a second engagement the product can no longer create.
+    other = "ENG-9999"
+    with case.db:
+        case.db.session.add(Engagement(id=other, name="other", scope_json=scope().model_dump_json(), created_at=0.0))
     target = case.add_target(eid, "10.0.0.1")
     foreign_target = case.add_target(other, "10.0.0.2")
     foreign_artifact = case.artifacts.put("private", type="command_output", engagement_id=other)

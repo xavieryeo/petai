@@ -2,8 +2,9 @@
 #
 # 1. Replace the name and every value below with your engagement's own.
 #    PETAI refuses to create an engagement from this file unchanged.
-# 2. petai engagement create --file THIS_FILE
-# 3. After later edits: petai engagement update --file THIS_FILE
+# 2. petai init DIR --file THIS_FILE     (a new workspace for this engagement)
+# 3. After later edits, from inside DIR: petai scope update --file THIS_FILE
+# 4. When the engagement is finished: petai destroy DIR --yes
 #
 # PETAI stores the engagement in the workspace database and journals every change.
 # Anything not under `include` is out of scope, and `exclude` always wins over `include`.

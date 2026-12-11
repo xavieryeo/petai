@@ -14,10 +14,9 @@ from .artifacts import ArtifactStore
 from .bootstrap import build_scheduler
 from .db import Database, SchemaError
 from .engagements import (
-    EngagementFile,
+    EngagementExists,
     EngagementFileError,
     EngagementService,
-    EngagementStateError,
     load_engagement_file,
     write_engagement_template,
 )
@@ -25,26 +24,39 @@ from .knowledge import KnowledgeBase
 from .models import Budget, TaskSpec
 from .observe import explain, export_obsidian, metrics
 from .provider_state import ProviderStateStore
-from .run_lock import SchedulerLocked, WorkspaceMoved, workspace_lock
+from .run_lock import SchedulerLocked, WorkspaceMoved
 from .tasks import TaskRegistry
-from .workspace import initialize_workspace, open_workspace
+from .workspace import (
+    NestedWorkspace,
+    NotAWorkspace,
+    destroy_workspace,
+    find_workspace,
+    initialize_workspace,
+    is_workspace,
+    open_workspace,
+    plan_destroy,
+)
 
 
 def _home(args) -> Path:
-    return Path(args.home or os.environ.get("PETAI_HOME", "./engagement")).resolve()
+    """The workspace: --home, else $PETAI_HOME, else this folder or its nearest parent that is one."""
+    if explicit := args.home or os.environ.get("PETAI_HOME"):
+        return Path(explicit).resolve()
+    if found := find_workspace(Path.cwd()):
+        return found
+    message = (
+        f"no PETAI workspace in {Path.cwd()} or any folder above it; "
+        "create one with `petai init DIR --file FILE`, or pass --home DIR"
+    )
+    raise FileNotFoundError(message)
 
 
-def _engagement(db: Database, args) -> str:
-    """The engagement named by -e, which must exist, or else the most recent one."""
-    engagements = EngagementService(db)
-    if eid := getattr(args, "engagement", None):
-        if not engagements.exists(eid):
-            sys.exit(f"no engagement {eid}; see `petai engagement list`")
-        return eid
-    latest = engagements.latest_id()
-    if latest is None:
-        sys.exit("no engagement; run `petai engagement create`")
-    return latest
+def _engagement(db: Database) -> str:
+    """The workspace's engagement: a workspace holds exactly one."""
+    eid = EngagementService(db).current_id()
+    if eid is None:
+        sys.exit("this workspace has no engagement yet; add it with `petai init --file FILE`")
+    return eid
 
 
 def _print_json(obj) -> None:
@@ -57,128 +69,86 @@ def _print_id(new_id: str) -> None:
     print(new_id)
 
 
-def cmd_init(args):
-    home = _home(args)
-    initialize_workspace(home)
-    print(f"initialised workspace {home}")
-
-
 class UsageError(Exception):
     """Arguments argparse cannot validate on its own; reported with the usage line."""
 
 
+TEMPLATE_HINT = "For a commented engagement file to edit, run `petai template --file FILE`."
+
+
+def cmd_template(args):
+    """Write an engagement file to edit; needs no workspace and opens no database."""
+    write_engagement_template(args.file)
+    print(f"wrote {args.file}; edit it, then run `petai init DIR --file {args.file}`")
+
+
+def cmd_init(args):
+    """Create a workspace with its engagement, or upgrade an existing workspace."""
+    home = Path(args.dir or args.home or os.environ.get("PETAI_HOME") or ".").resolve()
+    engagement = None
+    if args.file:
+        try:
+            engagement = load_engagement_file(args.file)  # before creating anything, so a bad file leaves no trace
+        except EngagementFileError as exc:
+            message = f"{exc}\n{TEMPLATE_HINT}"
+            raise EngagementFileError(message) from exc
+    elif not is_workspace(home):
+        message = f"a new workspace needs its engagement: petai init {args.dir or 'DIR'} --file FILE\n{TEMPLATE_HINT}"
+        raise UsageError(message)
+    initialize_workspace(home)
+    if engagement is None:
+        print(f"workspace {home} is up to date")
+        return
+    with open_workspace(home) as ws:
+        eid = EngagementService(ws.db).create_engagement(engagement.name, engagement.scope)
+    print(f"initialised workspace {home} for engagement {engagement.name} ({eid})")
+
+
 # Commands open the database read-only unless the action writes, so a new
 # action that writes fails loudly instead of quietly gaining write access.
-def cmd_engagement(args):
+def cmd_scope(args):
     match args.action:
-        case "template":
-            _write_engagement_template(args)
-        case "create":
-            _create_engagement(args)
         case "show":
-            _show_engagement(args)
+            with open_workspace(_home(args), read_only=True) as ws:
+                _print_json(EngagementService(ws.db).get(_engagement(ws.db)))
         case "update":
-            _update_engagement(args)
-        case "list":
-            _list_engagements(args)
-        case "delete":
-            _delete_engagement(args)
-        case "restore":
-            _restore_engagement(args)
+            _update_scope(args)
         case _:
             raise NotImplementedError(args.action)
 
 
-TEMPLATE_HINT = "For a commented template to edit, run `petai engagement template --file FILE`."
-
-
-def _write_engagement_template(args):
-    """Write a template to edit; needs no workspace and opens no database."""
+def _update_scope(args):
+    """Make the engagement match its edited file; print the old and new name and scope."""
     if not args.file:
-        message = "engagement template requires --file FILE (where to write the template)"
+        message = "scope update requires --file FILE (the engagement file)"
         raise UsageError(message)
-    write_engagement_template(args.file)
-    print(f"wrote {args.file}; edit it, then run `petai engagement create --file {args.file}`")
-
-
-def _create_engagement(args):
-    try:
-        engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
-    except (UsageError, EngagementFileError) as exc:
-        # Every problem with the file gets the same way forward.
-        message = f"{exc}\n{TEMPLATE_HINT}"
-        raise type(exc)(message) from exc
-    with open_workspace(_home(args)) as ws:
-        _print_id(EngagementService(ws.db).create_engagement(engagement.name, engagement.scope))
-
-
-def _show_engagement(args):
-    with open_workspace(_home(args), read_only=True) as ws:
-        _print_json(EngagementService(ws.db).get(_engagement(ws.db, args)))
-
-
-def _update_engagement(args):
-    """Make an engagement match its file; print the old and new name and scope."""
-    engagement = _engagement_file(args)  # before opening the database, so a bad file writes nothing
+    engagement = load_engagement_file(args.file)  # before opening the database, so a bad file writes nothing
     with open_workspace(_home(args)) as ws:
         engagements = EngagementService(ws.db)
-        eid = _engagement(ws.db, args)
+        eid = _engagement(ws.db)
         old = engagements.update(eid, name=engagement.name, scope=engagement.scope)
         current = engagements.get(eid)
         _print_json({"old": old, "new": {"name": current["name"], "scope": current["scope"]}})
 
 
-def _engagement_file(args) -> EngagementFile:
-    if not args.file:
-        message = f"engagement {args.action} requires --file FILE (a TOML engagement file)"
-        raise UsageError(message)
-    return load_engagement_file(args.file)
-
-
-def _list_engagements(args):
-    with open_workspace(_home(args), read_only=True) as ws:
-        _print_json(EngagementService(ws.db).list(include_archived=args.archived))
-
-
-def _named_engagement(args) -> str:
-    """Deleting and restoring never fall back to the latest engagement: -e is required."""
-    if not args.engagement:
-        message = f"engagement {args.action} requires -e ENGAGEMENT; it never defaults to the latest engagement"
-        raise UsageError(message)
-    return args.engagement
-
-
-def _delete_engagement(args):
-    """Archive an engagement, or with --purge remove it and its data; only with --yes."""
-    eid = _named_engagement(args)
-    home = _home(args)
-    with open_workspace(home) as ws, workspace_lock(home):  # no scheduler may run meanwhile
-        engagements = EngagementService(ws.db)
-        _engagement(ws.db, args)  # exits for an unknown engagement
-        if not args.yes:
-            action = "purge" if args.purge else "archive"
-            _print_json({"engagement": engagements.get(eid), "action": action, "contents": engagements.contents(eid)})
-            engagements.check_deletable(eid, purge=args.purge)
-            print(f"nothing changed; add --yes to {action} {eid}", file=sys.stderr)
-            sys.exit(1)
-        if args.purge:
-            removed = engagements.purge(eid, artifacts=ArtifactStore(ws.db, ws.home / "artifacts"))
-            _print_json({"purged": eid, "removed": removed})
-        else:
-            _print_json(engagements.archive(eid))
-
-
-def _restore_engagement(args):
-    eid = _named_engagement(args)
-    with open_workspace(_home(args)) as ws:
-        _engagement(ws.db, args)
-        _print_json(EngagementService(ws.db).restore(eid))
+def cmd_destroy(args):
+    """Delete a finished engagement's workspace; without --yes, only show what would go."""
+    if not args.yes:
+        plan = plan_destroy(args.dir)
+        _print_json({"workspace": str(plan.home), "delete": plan.owned, "keep": plan.kept})
+        print(f"nothing deleted; add --yes to destroy {plan.home}", file=sys.stderr)
+        sys.exit(1)
+    done = destroy_workspace(args.dir)
+    if done.kept:
+        print(f"destroyed workspace {done.home}; kept files PETAI did not create: {', '.join(done.kept)}")
+    else:
+        print(f"destroyed workspace {done.home}")
 
 
 def cmd_target(args):
     with open_workspace(_home(args), read_only=args.action != "add") as ws:
         engagements = EngagementService(ws.db)
-        eid = _engagement(ws.db, args)
+        eid = _engagement(ws.db)
         if args.action == "add":
             artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
             _print_id(engagements.add_target(eid, args.address, args.name, args.weight, artifacts=artifacts))
@@ -189,7 +159,7 @@ def cmd_target(args):
 def cmd_task(args):
     with open_workspace(_home(args), read_only=args.action not in {"add", "cancel"}) as ws:
         tasks = TaskRegistry(ws.db)
-        eid = _engagement(ws.db, args)
+        eid = _engagement(ws.db)
         if args.action == "add":
             spec = TaskSpec(
                 type=args.type,
@@ -233,7 +203,7 @@ def cmd_obs(args):
     with open_workspace(_home(args), read_only=args.action not in {"review", "validate", "reject"}) as ws:
         artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
         knowledge = KnowledgeBase(ws.db, artifacts)
-        eid = _engagement(ws.db, args)
+        eid = _engagement(ws.db)
         if args.action == "list":
             for o in knowledge.query(
                 eid,
@@ -296,7 +266,7 @@ def cmd_export(args):
         artifacts = ArtifactStore(ws.db, ws.home / "artifacts")
         out = Path(args.out or ws.home / "exports" / "obsidian")
         count = export_obsidian(
-            _engagement(ws.db, args),
+            _engagement(ws.db),
             out,
             db=ws.db,
             tasks=TaskRegistry(ws.db),
@@ -316,19 +286,30 @@ def cmd_provider(args):
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="petai")
-    p.add_argument("--home", help="workspace directory (default $PETAI_HOME or ./engagement)")
-    p.add_argument("-e", "--engagement")
+    p.add_argument(
+        "--home",
+        help="workspace directory (default: $PETAI_HOME, else this folder or its nearest parent that is a workspace)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("init").set_defaults(fn=cmd_init)
+    tp = sub.add_parser("template", help="write an engagement file to edit")
+    tp.add_argument("--file", required=True)
+    tp.set_defaults(fn=cmd_template)
 
-    e = sub.add_parser("engagement")
-    e.add_argument("action", choices=["template", "create", "list", "show", "update", "delete", "restore"])
-    e.add_argument("--file", help="TOML engagement file: name and [scope] (template writes one to edit)")
-    e.add_argument("--archived", action="store_true", help="list: include archived engagements")
-    e.add_argument("--purge", action="store_true", help="delete: remove the engagement and its data, not archive it")
-    e.add_argument("--yes", action="store_true", help="delete: do it; without --yes, only show what would change")
-    e.set_defaults(fn=cmd_engagement)
+    i = sub.add_parser("init", help="create a workspace with its engagement, or upgrade one")
+    i.add_argument("dir", nargs="?", help="workspace directory (default: --home, $PETAI_HOME or this folder)")
+    i.add_argument("--file", help="engagement file; required for a new workspace")
+    i.set_defaults(fn=cmd_init)
+
+    sc = sub.add_parser("scope", help="the engagement's name and scope")
+    sc.add_argument("action", choices=["show", "update"])
+    sc.add_argument("--file", help="update: the edited engagement file")
+    sc.set_defaults(fn=cmd_scope)
+
+    d = sub.add_parser("destroy", help="delete a finished engagement's workspace")
+    d.add_argument("dir")
+    d.add_argument("--yes", action="store_true", help="do it; without --yes, only show what would be deleted")
+    d.set_defaults(fn=cmd_destroy)
 
     t = sub.add_parser("target")
     t.add_argument("action", choices=["add", "list"])
@@ -405,7 +386,9 @@ def main(argv: list[str] | None = None) -> None:
         SchedulerLocked,
         WorkspaceMoved,
         EngagementFileError,
-        EngagementStateError,
+        EngagementExists,
+        NotAWorkspace,
+        NestedWorkspace,
     ) as exc:
         p.exit(1, f"{exc}\n")
 

@@ -60,7 +60,7 @@ def test_commands_only_construct_their_dependencies_and_close_databases(tmp_path
     for name in ("ResourceGovernor", "ModelRouter", "Executor", "ContextResolver", "ProviderRegistry", "Scheduler"):
         monkeypatch.setattr(bootstrap, name, forbidden)
     home_args = ["--home", str(tmp_path)]
-    main([*home_args, "init"])
+    initialize_workspace(tmp_path)
     with open_workspace(tmp_path) as ws:
         EngagementService(ws.db).create_engagement("test", scope())
         ProviderStateStore(ws.db).pause_provider("claude", 3600, "test")
@@ -75,8 +75,7 @@ def test_commands_only_construct_their_dependencies_and_close_databases(tmp_path
 
     monkeypatch.setattr(Database, "__init__", record_open)
     for command in (
-        ["engagement", "list"],
-        ["engagement", "show"],
+        ["scope", "show"],
         ["target", "list"],
         ["task", "list"],
         ["obs", "list"],
@@ -97,7 +96,7 @@ def test_commands_only_construct_their_dependencies_and_close_databases(tmp_path
             db.one("SELECT 1")
     with open_workspace(tmp_path, read_only=True) as ws:
         assert not ProviderStateStore(ws.db).provider_paused("claude")[0]
-    assert "initialised" in capsys.readouterr().out
+    capsys.readouterr()
 
 
 def test_fake_configuration_is_resolved_before_composition(tmp_path):
