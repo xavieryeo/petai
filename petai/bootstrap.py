@@ -1,6 +1,7 @@
 """Composition at application entry points. Components never receive a workspace."""
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from .artifacts import ArtifactStore
 from .authorization import ExecutionAuthorization
@@ -20,6 +21,7 @@ from .reasoning import ReasoningRunner
 from .recovery import RecoveryService
 from .router import ModelRouter
 from .scheduler import Scheduler
+from .secrets import SecretStore
 from .tasks import TaskRegistry
 from .workspace import Workspace
 
@@ -38,6 +40,7 @@ def build_scheduler(
     fake: bool = False,
     providers: Mapping[str, Provider] | None = None,
     factories: Mapping[str, ProviderFactory] | None = None,
+    secrets_path: str | Path | None = None,
 ) -> Scheduler:
     """Build a fresh run. Supplied adapter objects remain owned by the caller.
 
@@ -60,16 +63,17 @@ def build_scheduler(
     tasks = TaskRegistry(db)
     engagements = EngagementService(db)
     provider_state = ProviderStateStore(db)
-    authorization = ExecutionAuthorization(db, tasks, engagements)
+    secrets = SecretStore(secrets_path)
+    authorization = ExecutionAuthorization(db, tasks, engagements, secrets)
     governor = ResourceGovernor(config.concurrency, config.providers, provider_state)
     jobs = JobDispatcher(
         db=db,
         tasks=tasks,
         handlers=HandlerRunner(db, tasks, artifacts, knowledge),
         reasoning=ReasoningRunner(
-            db, artifacts, ContextResolver(db, artifacts, knowledge), engagements.scope, registry
+            db, artifacts, ContextResolver(db, artifacts, knowledge, secrets), engagements.scope, registry
         ),
-        executor=Executor(db, artifacts, authorization),
+        executor=Executor(db, artifacts, authorization, secrets),
         authorization=authorization,
         provider_state=provider_state,
     )

@@ -153,6 +153,10 @@ INVESTIGATE_INSTRUCTION = """Work towards the task objective.
    (cite artifact_id and [first_line, last_line]). Use kind "finding" only for security-relevant issues.
 2. Choose ONE next_action:
    - "exec": a single command as argv (no shell), naming only hosts in scope.
+     To use a credential from available_secrets, put ${secret:NAME} in an argv
+     item (e.g. "elastic:${secret:elk_pass}"); its value is filled in at run
+     time and is never shown to you. A host-bound secret only works in a command
+     confined to its hosts.
    - "spawn": list narrower sub-objectives for separate tasks (only if genuinely independent).
    - "done": the objective is met or cannot be advanced; give a short summary.
 Prefer the least intrusive action that answers the question. Do not repeat a command already in recent_executions."""

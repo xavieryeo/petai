@@ -14,13 +14,21 @@ from .artifacts import ArtifactStore
 from .db import Database
 from .knowledge import KnowledgeBase
 from .orm import Execution, Target, Task
+from .secrets import SecretStore
 
 
 class ContextResolver:
-    def __init__(self, db: Database, artifacts: ArtifactStore, knowledge: KnowledgeBase):
+    def __init__(
+        self,
+        db: Database,
+        artifacts: ArtifactStore,
+        knowledge: KnowledgeBase,
+        secrets: SecretStore | None = None,
+    ):
         self.db = db
         self.artifacts = artifacts
         self.knowledge = knowledge
+        self.secrets = secrets or SecretStore(None)
 
     def build(
         self, task: dict[str, Any], *, scope: dict[str, Any], extra: dict[str, Any] | None = None
@@ -83,6 +91,7 @@ class ContextResolver:
             "established_observations": observations,
             "recent_executions": executions,
             "relevant_evidence": refs,
+            "available_secrets": self.secrets.context_entries(),
             "params": task["params"],
             "remaining_budget": _remaining(task),
             **(extra or {}),

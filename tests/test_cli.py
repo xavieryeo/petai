@@ -28,6 +28,7 @@ ACCESS = {
     ("obs", "show"): "read",
     ("provider", "resume"): "write",
     ("provider", "status"): "read",
+    ("secret", "list"): "none",  # reads the secrets file, not the workspace database
 }
 
 ARGV = {
@@ -109,7 +110,20 @@ def test_every_cli_action_is_classified():
 
 @pytest.mark.parametrize(("command", "access"), sorted(ACCESS.items()))
 def test_action_opens_the_database_only_as_writable_as_it_needs(opened, command, access):
+    if access == "none":
+        return  # covered by test_secret_list_opens_no_workspace
     assert opened(ARGV.get(command, list(command))) is (access == "read")
+
+
+def test_secret_list_opens_no_workspace(monkeypatch, tmp_path, capsys):
+    secrets = tmp_path / "secrets.toml"
+    secrets.write_text('elk_pass = "SUPERSECRETVALUE"\n')
+    opened = []
+    monkeypatch.setattr(cli, "open_workspace", lambda *a, **k: opened.append(True))
+    cli.main(["secret", "list", "--file", str(secrets)])
+    out = capsys.readouterr().out
+    assert opened == []  # the secrets file is independent of the workspace
+    assert "elk_pass" in out and "SUPERSECRETVALUE" not in out  # names, never values
 
 
 @pytest.mark.parametrize("argv", [["explain", "x"], ["lineage", "x"], ["metrics"], ["export"]])

@@ -7,6 +7,7 @@ from .db import Database, loads
 from .engagements import EngagementService
 from .models import ExecJob, TaskState
 from .policy import Decision
+from .secrets import SecretStore
 from .tasks import TaskRegistry
 
 
@@ -27,10 +28,17 @@ class AuthorizedExecution:
 
 
 class ExecutionAuthorization:
-    def __init__(self, db: Database, tasks: TaskRegistry, engagements: EngagementService):
+    def __init__(
+        self,
+        db: Database,
+        tasks: TaskRegistry,
+        engagements: EngagementService,
+        secrets: SecretStore | None = None,
+    ):
         self.db = db
         self.tasks = tasks
         self.engagements = engagements
+        self.secrets = secrets or SecretStore(None)
 
     def check(self, task: dict, job: ExecJob) -> Decision:
         address = None
@@ -39,7 +47,14 @@ class ExecutionAuthorization:
             if target is None or target["engagement_id"] != task["engagement_id"]:
                 return Decision(allowed=False, reason="target does not belong to the engagement")
             address = target["address"]
-        return self.engagements.policy(task["engagement_id"]).check_exec(job.argv, target_address=address)
+        policy = self.engagements.policy(task["engagement_id"])
+        decision = policy.check_exec(job.argv, target_address=address)
+        if not decision.allowed:
+            return decision
+        # Scope first, then secret references: a host-bound credential may only
+        # appear in a command confined to its hosts. Read live, so a credential
+        # added mid-engagement is usable on the next attempt.
+        return self.secrets.check(job.argv, policy)
 
     def authorize(self, task_id: str, job: ExecJob) -> AuthorizedExecution:
         task = self.tasks.get(task_id)
