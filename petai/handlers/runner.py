@@ -35,6 +35,13 @@ class _Artifacts:
         node = self._store.node(node_id)
         return node is not None and node["engagement_id"] == self._engagement_id
 
+    def node_type(self, node_id: str) -> str | None:
+        """Return the node's type if it exists in this engagement, else None."""
+        node = self._store.node(node_id)
+        if node is not None and node["engagement_id"] == self._engagement_id:
+            return node["type"]
+        return None
+
 
 class _Observations:
     def __init__(self, knowledge: KnowledgeBase, task: dict):

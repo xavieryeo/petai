@@ -175,9 +175,21 @@ INVESTIGATE_INSTRUCTION = """Work towards the task objective.
 Prefer the least intrusive action that answers the question. Do not repeat a command already in recent_executions."""
 
 
+_ALLOWED_REF_TYPES = {"execution", "observation"}
+
+
 def _validate_refs(ctx: StepContext, refs: list[str]) -> list[str]:
-    """Return IDs that do not exist as nodes in this engagement."""
-    return [r for r in refs if not ctx.artifacts.node_exists(r)]
+    """Return IDs that are invalid prompted_by references.
+
+    A ref is invalid if the node does not exist in this engagement or
+    if its type is not execution or observation (e.g. artifact nodes).
+    """
+    bad: list[str] = []
+    for r in refs:
+        node_type = ctx.artifacts.node_type(r)
+        if node_type is None or node_type not in _ALLOWED_REF_TYPES:
+            bad.append(r)
+    return bad
 
 
 @handler("agent.investigate")

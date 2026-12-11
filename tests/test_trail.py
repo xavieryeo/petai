@@ -152,6 +152,27 @@ def test_validate_refs_rejects_nonexistent(tmp_path, monkeypatch):
     assert set(result["bad"]) == {"OBS-9999", "EXEC-9999"}
 
 
+def test_validate_refs_rejects_artifact_nodes(tmp_path, monkeypatch):
+    case, _ = make_case(tmp_path)
+    eid = case.create_engagement("test", scope())
+    target = case.add_target(eid, "10.0.0.1")
+    # Create an artifact node — valid node, but wrong type for prompted_by.
+    case.artifacts.add_node("ART-0001", "artifact", eid, {"kind": "stdout"})
+    # Also create a valid execution for comparison.
+    case.artifacts.add_node("EXEC-0001", "execution", eid, {"argv": []})
+    tid = case.tasks.create(eid, TaskSpec(type="test.validate_refs3", objective="test", target_id=target))
+
+    async def handler(ctx):
+        bad = _validate_refs(ctx, ["ART-0001", "EXEC-0001"])
+        return Done({"bad": bad})
+
+    monkeypatch.setitem(REGISTRY, "test.validate_refs3", handler)
+    runner = HandlerRunner(case.db, case.tasks, case.artifacts, case.knowledge)
+    result = asyncio.run(runner.run(case.tasks.get(tid))).outcome.result
+    # ART-0001 should be rejected (wrong type), EXEC-0001 accepted.
+    assert result["bad"] == ["ART-0001"]
+
+
 # ---------------------------------------------------------------------------
 # _render_trail
 # ---------------------------------------------------------------------------
