@@ -15,10 +15,10 @@ from .bootstrap import build_scheduler
 from .db import Database, SchemaError
 from .engagements import (
     EngagementExists,
-    EngagementFileError,
     EngagementService,
-    load_engagement_file,
-    write_engagement_template,
+    ScopeFileError,
+    load_scope_file,
+    write_scope_template,
 )
 from .knowledge import KnowledgeBase
 from .models import Budget, TaskSpec
@@ -52,10 +52,10 @@ def _home(args) -> Path:
 
 
 def _engagement(db: Database) -> str:
-    """The workspace's engagement: a workspace holds exactly one."""
+    """The workspace's engagement: a workspace holds exactly one, with its scope."""
     eid = EngagementService(db).current_id()
     if eid is None:
-        sys.exit("this workspace has no engagement yet; add it with `petai init --file FILE`")
+        sys.exit("this workspace has no scope yet; add it with `petai init --file FILE`")
     return eid
 
 
@@ -73,35 +73,36 @@ class UsageError(Exception):
     """Arguments argparse cannot validate on its own; reported with the usage line."""
 
 
-TEMPLATE_HINT = "For a commented engagement file to edit, run `petai template --file FILE`."
+TEMPLATE_HINT = "For a commented scope file to edit, run `petai template --file FILE`."
 
 
 def cmd_template(args):
-    """Write an engagement file to edit; needs no workspace and opens no database."""
-    write_engagement_template(args.file)
+    """Write a scope file to edit; needs no workspace and opens no database."""
+    write_scope_template(args.file)
     print(f"wrote {args.file}; edit it, then run `petai init DIR --file {args.file}`")
 
 
 def cmd_init(args):
-    """Create a workspace with its engagement, or upgrade an existing workspace."""
+    """Create a workspace with its scope, or upgrade an existing workspace."""
     home = Path(args.dir or args.home or os.environ.get("PETAI_HOME") or ".").resolve()
-    engagement = None
+    scope_file = None
     if args.file:
         try:
-            engagement = load_engagement_file(args.file)  # before creating anything, so a bad file leaves no trace
-        except EngagementFileError as exc:
+            scope_file = load_scope_file(args.file)  # before creating anything, so a bad file leaves no trace
+        except ScopeFileError as exc:
             message = f"{exc}\n{TEMPLATE_HINT}"
-            raise EngagementFileError(message) from exc
+            raise ScopeFileError(message) from exc
     elif not is_workspace(home):
-        message = f"a new workspace needs its engagement: petai init {args.dir or 'DIR'} --file FILE\n{TEMPLATE_HINT}"
+        message = f"a new workspace needs its scope: petai init {args.dir or 'DIR'} --file FILE\n{TEMPLATE_HINT}"
         raise UsageError(message)
     initialize_workspace(home)
-    if engagement is None:
+    if scope_file is None:
         print(f"workspace {home} is up to date")
         return
     with open_workspace(home) as ws:
-        eid = EngagementService(ws.db).create_engagement(engagement.name, engagement.scope)
-    print(f"initialised workspace {home} for engagement {engagement.name} ({eid})")
+        # The folder's name is the engagement's name.
+        EngagementService(ws.db).create_engagement(home.name, scope_file.scope)
+    print(f"initialised workspace {home}")
 
 
 # Commands open the database read-only unless the action writes, so a new
@@ -110,7 +111,7 @@ def cmd_scope(args):
     match args.action:
         case "show":
             with open_workspace(_home(args), read_only=True) as ws:
-                _print_json(EngagementService(ws.db).get(_engagement(ws.db)))
+                _print_json(EngagementService(ws.db).scope(_engagement(ws.db)).model_dump())
         case "update":
             _update_scope(args)
         case _:
@@ -118,17 +119,16 @@ def cmd_scope(args):
 
 
 def _update_scope(args):
-    """Make the engagement match its edited file; print the old and new name and scope."""
+    """Make the scope match its edited file; print the old and new scope."""
     if not args.file:
-        message = "scope update requires --file FILE (the engagement file)"
+        message = "scope update requires --file FILE (the scope file)"
         raise UsageError(message)
-    engagement = load_engagement_file(args.file)  # before opening the database, so a bad file writes nothing
+    scope_file = load_scope_file(args.file)  # before opening the database, so a bad file writes nothing
     with open_workspace(_home(args)) as ws:
         engagements = EngagementService(ws.db)
         eid = _engagement(ws.db)
-        old = engagements.update(eid, name=engagement.name, scope=engagement.scope)
-        current = engagements.get(eid)
-        _print_json({"old": old, "new": {"name": current["name"], "scope": current["scope"]}})
+        old = engagements.update(eid, scope_file.scope)
+        _print_json({"old": old.model_dump(), "new": engagements.scope(eid).model_dump()})
 
 
 def cmd_destroy(args):
@@ -292,18 +292,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    tp = sub.add_parser("template", help="write an engagement file to edit")
+    tp = sub.add_parser("template", help="write a scope file to edit")
     tp.add_argument("--file", required=True)
     tp.set_defaults(fn=cmd_template)
 
-    i = sub.add_parser("init", help="create a workspace with its engagement, or upgrade one")
+    i = sub.add_parser("init", help="create a workspace with its scope, or upgrade one")
     i.add_argument("dir", nargs="?", help="workspace directory (default: --home, $PETAI_HOME or this folder)")
-    i.add_argument("--file", help="engagement file; required for a new workspace")
+    i.add_argument("--file", help="scope file; required for a new workspace")
     i.set_defaults(fn=cmd_init)
 
-    sc = sub.add_parser("scope", help="the engagement's name and scope")
+    sc = sub.add_parser("scope", help="the workspace's scope")
     sc.add_argument("action", choices=["show", "update"])
-    sc.add_argument("--file", help="update: the edited engagement file")
+    sc.add_argument("--file", help="update: the edited scope file")
     sc.set_defaults(fn=cmd_scope)
 
     d = sub.add_parser("destroy", help="delete a finished engagement's workspace")
@@ -385,7 +385,7 @@ def main(argv: list[str] | None = None) -> None:
         SchemaError,
         SchedulerLocked,
         WorkspaceMoved,
-        EngagementFileError,
+        ScopeFileError,
         EngagementExists,
         NotAWorkspace,
         NestedWorkspace,

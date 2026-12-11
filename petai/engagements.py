@@ -6,7 +6,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import select
 
 from .artifacts import ArtifactStore
@@ -18,71 +18,78 @@ from .orm import (
 from .policy import PolicyEngine, Scope
 
 
-class EngagementFile(BaseModel):
-    """An engagement as people write it: a TOML file with a name and a [scope] table.
+class ScopeFile(BaseModel):
+    """A workspace's scope as people write it: a TOML file with a [scope] table.
 
     The database stays the source of truth and the journal records every change; the
-    file is only how a person describes the engagement to create or update it.
+    file is only how a person writes the scope to create the workspace or update it.
+    The workspace folder's name is the engagement's name.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1)
     scope: Scope
 
 
-class EngagementFileError(ValueError):
-    """An engagement file that cannot be read or is not a valid engagement."""
+class ScopeFileError(ValueError):
+    """A scope file that cannot be read or is not a valid scope."""
 
 
-def engagement_template() -> str:
+def scope_template() -> str:
     """The commented starting point that `petai template` writes."""
-    return files("petai").joinpath("templates", "engagement.toml").read_text()
+    return files("petai").joinpath("templates", "scope.toml").read_text()
 
 
-def write_engagement_template(path: str | Path) -> None:
+def write_scope_template(path: str | Path) -> None:
     path = Path(path)
     try:
-        with path.open("x") as f:  # never overwrite: the file may hold a real engagement
-            f.write(engagement_template())
+        with path.open("x", encoding="utf-8") as f:  # never overwrite: the file may hold a real scope
+            f.write(scope_template())
     except FileExistsError as exc:
         message = f"{path} already exists; choose another file name"
-        raise EngagementFileError(message) from exc
+        raise ScopeFileError(message) from exc
     except OSError as exc:
-        message = f"cannot write engagement file {path}: {exc.strerror or exc}"
-        raise EngagementFileError(message) from exc
+        message = f"cannot write scope file {path}: {exc.strerror or exc}"
+        raise ScopeFileError(message) from exc
 
 
-def load_engagement_file(path: str | Path) -> EngagementFile:
+def load_scope_file(path: str | Path) -> ScopeFile:
     path = Path(path)
     if path.suffix.lower() == ".json":
-        message = f"{path}: engagement files are TOML now; `petai template --file FILE` writes one to edit"
-        raise EngagementFileError(message)
+        message = f"{path}: scope files are TOML now; `petai template --file FILE` writes one to edit"
+        raise ScopeFileError(message)
     try:
-        engagement = _parse_engagement(path.read_text())
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        if "name" in data:
+            message = (
+                f"{path} has a `name`, which scope files no longer have: the workspace folder's name "
+                "is the engagement's name. Delete the `name` line."
+            )
+            raise ScopeFileError(message)
+        scope_file = ScopeFile.model_validate(data)
     except OSError as exc:
-        message = f"cannot read engagement file {path}: {exc.strerror or exc}"
-        raise EngagementFileError(message) from exc
+        message = f"cannot read scope file {path}: {exc.strerror or exc}"
+        raise ScopeFileError(message) from exc
     except tomllib.TOMLDecodeError as exc:
-        message = f"engagement file {path} is not valid TOML: {exc}"
-        raise EngagementFileError(message) from exc
+        message = f"scope file {path} is not valid TOML: {exc}"
+        raise ScopeFileError(message) from exc
     except ValidationError as exc:
-        message = f"engagement file {path} is not a valid engagement:\n{exc}"
-        raise EngagementFileError(message) from exc
+        message = f"scope file {path} is not a valid scope:\n{exc}"
+        raise ScopeFileError(message) from exc
     # Compare what the file means, not its bytes: comments, spacing and key order
-    # do not make the template's placeholder engagement any less of a placeholder.
-    if engagement.model_dump() == _parse_engagement(engagement_template()).model_dump():
-        message = f"{path} is the unedited template from `petai template`; set its name and [scope] first"
-        raise EngagementFileError(message)
-    return engagement
+    # do not make the template's placeholder scope any less of a placeholder.
+    if scope_file.model_dump() == _parse_scope(scope_template()).model_dump():
+        message = f"{path} is the unedited template from `petai template`; set its [scope] first"
+        raise ScopeFileError(message)
+    return scope_file
 
 
-def _parse_engagement(text: str) -> EngagementFile:
-    return EngagementFile.model_validate(tomllib.loads(text))
+def _parse_scope(text: str) -> ScopeFile:
+    return ScopeFile.model_validate(tomllib.loads(text))
 
 
 class EngagementExists(ValueError):
-    """A workspace holds one engagement; it already has one."""
+    """A workspace holds one engagement, so one scope; it already has it."""
 
 
 class EngagementService:
@@ -94,10 +101,7 @@ class EngagementService:
         with self.db:
             existing = self.db.session.scalar(select(Engagement).limit(1))
             if existing is not None:
-                message = (
-                    f"this workspace already has engagement {existing.id} ({existing.name}); "
-                    "change it with `petai scope update --file FILE`, or create a new workspace"
-                )
+                message = "this workspace already has its scope; change it with `petai scope update --file FILE`"
                 raise EngagementExists(message)
             eid = self.db.next_id("ENG")
             self.db.session.add(
@@ -119,16 +123,12 @@ class EngagementService:
             )
         return old
 
-    def update(self, engagement_id: str, *, name: str, scope: Scope) -> dict[str, Any]:
-        """Make the engagement match a name and scope; journal what changed; return the old values."""
+    def update(self, engagement_id: str, scope: Scope) -> Scope:
+        """Make the scope match; journal it only if it changed; return the old scope."""
         with self.db:
-            engagement = self._engagement(engagement_id)  # KeyError for an unknown engagement, before any write
-            old = {"name": engagement.name, "scope": Scope.model_validate_json(engagement.scope_json).model_dump()}
-            if scope.model_dump() != old["scope"]:
+            old = Scope.model_validate_json(self._engagement(engagement_id).scope_json)  # KeyError before any write
+            if scope.model_dump() != old.model_dump():
                 self.update_scope(engagement_id, scope)
-            if name != old["name"]:
-                engagement.name = name
-                self.db.event("engagement.renamed", {"old": old["name"], "new": name}, engagement_id=engagement_id)
         return old
 
     def current_id(self) -> str | None:
@@ -139,16 +139,6 @@ class EngagementService:
             message = "this workspace holds more than one engagement"
             raise EngagementExists(message)
         return ids[0] if ids else None
-
-    def get(self, engagement_id: str) -> dict:
-        with self.db.read():
-            engagement = self._engagement(engagement_id)
-        return {
-            "id": engagement.id,
-            "name": engagement.name,
-            "created_at": engagement.created_at,
-            "scope": Scope.model_validate_json(engagement.scope_json).model_dump(),
-        }
 
     def scope(self, engagement_id: str) -> Scope:
         with self.db.read():

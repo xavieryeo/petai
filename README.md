@@ -58,8 +58,8 @@ from petai.workspace import initialize_workspace, open_workspace
 
 home = Path("lab")
 initialize_workspace(home)  # explicit setup/upgrade, not part of normal opens
-# `petai init lab --file lab.toml` also creates the engagement:
-# EngagementService(ws.db).create_engagement(name, scope)
+# `petai init lab --file scope.toml` also stores the scope, named after the folder:
+# EngagementService(ws.db).create_engagement(home.name, scope)
 
 with open_workspace(home, read_only=True) as ws:
     tasks = TaskRegistry(ws.db).list()
@@ -79,8 +79,8 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run 
 
 ```bash
 uv sync --locked
-uv run petai template --file lab.toml        # writes a commented engagement file; edit it first
-uv run petai init lab --file lab.toml        # a workspace for this engagement, with petai.toml defaults
+uv run petai template --file scope.toml      # writes a commented scope file; edit it first
+uv run petai init lab --file scope.toml      # a workspace for this engagement, named "lab", with petai.toml defaults
 cd lab                                       # commands find the workspace from here, or any folder inside it
 uv run petai target add 192.168.2.20
 uv run petai task add --type recon.port_scan --target TGT-0001 --objective "Enumerate services"
@@ -99,7 +99,7 @@ cd .. && uv run petai destroy lab --yes   # when the engagement is finished
 
 A workspace is one engagement: its scope, targets, tasks, journal and artifacts in one folder. Commands find the workspace the way git finds a repository, in the current folder or the nearest folder above it; `--home DIR` or `$PETAI_HOME` choose one explicitly. Workspaces cannot be nested.
 
-Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds the engagement's name and rules of engagement. `petai template --file FILE` writes a commented one ([`petai/templates/engagement.toml`](petai/templates/engagement.toml)) and never overwrites a file. `petai init DIR --file FILE` creates the workspace with its engagement, and `petai scope update --file FILE` makes the engagement match its edited file and journals what changed; `petai scope show` prints the stored engagement. Both refuse the template until it is edited, comparing the parsed engagement, so comments, spacing and key order do not matter, and every `init` error points to `petai template`. The workspace database stays the source of truth; the engagement file stays yours and is never copied into the workspace. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
+Files you edit are TOML: `petai.toml` configures the workspace, and a scope file holds its rules of engagement in a `[scope]` table. The workspace folder's name is the engagement's name. `petai template --file FILE` writes a commented scope file ([`petai/templates/scope.toml`](petai/templates/scope.toml)) and never overwrites a file. `petai init DIR --file FILE` creates the workspace with its scope, and `petai scope update --file FILE` makes the scope match its edited file and journals what changed; `petai scope show` prints the stored scope. Both refuse the template until it is edited, comparing the parsed scope, so comments, spacing and key order do not matter, and every `init` error points to `petai template`. The workspace database stays the source of truth; the scope file stays yours and is never copied into the workspace. Files from before scope files had a `name`; delete that line. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
 
 When an engagement is finished, `petai destroy DIR` shows what it would delete and `--yes` deletes it. It removes only what PETAI created (`petai.db`, `petai.toml`, `artifacts/`, `exports/`), keeps any other files and the folder that holds them, refuses a folder that is not a workspace, a symbolic link, or the folder you are in, and refuses while a scheduler holds the workspace lock: stop `petai run` first.
 

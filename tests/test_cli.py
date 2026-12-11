@@ -7,7 +7,7 @@ import pytest
 import tomli_w
 
 from petai import cli
-from petai.engagements import EngagementService, engagement_template
+from petai.engagements import EngagementService, scope_template
 from petai.run_lock import workspace_lock
 from petai.workspace import initialize_workspace, open_workspace
 
@@ -31,17 +31,17 @@ ACCESS = {
 }
 
 ARGV = {
-    ("scope", "update"): ["scope", "update", "--file", "engagement.toml"],
+    ("scope", "update"): ["scope", "update", "--file", "scope.toml"],
     ("target", "add"): ["target", "add", "10.0.0.1"],
 }
 
 HINT = "petai template --file FILE"
 
 
-def engagement_file(path, name="e", **scope):
-    """Write a TOML engagement file and return its path as a string."""
+def scope_file(path, **scope):
+    """Write a TOML scope file and return its path as a string."""
     scope = scope or {"include": ["10.0.0.0/8"]}
-    path.write_text(tomli_w.dumps({"name": name, "scope": scope}))
+    path.write_text(tomli_w.dumps({"scope": scope}))
     return str(path)
 
 
@@ -49,7 +49,7 @@ def engagement_file(path, name="e", **scope):
 def workspace(tmp_path, capsys):
     """A workspace with its engagement, made the way people make one."""
     home = tmp_path / "ws"
-    cli.main(["init", str(home), "--file", engagement_file(tmp_path / "engagement.toml")])
+    cli.main(["init", str(home), "--file", scope_file(tmp_path / "scope.toml")])
     capsys.readouterr()
     return home
 
@@ -72,7 +72,7 @@ class Opened(Exception):
 @pytest.fixture
 def opened(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    engagement_file(tmp_path / "engagement.toml", name="changed")
+    scope_file(tmp_path / "scope.toml", include=["10.9.0.0/16"])
     modes = []
 
     @contextmanager
@@ -125,43 +125,39 @@ def test_run_opens_writable(opened):
 def test_template_init_target_scope_destroy(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     cli.main(["template", "--file", "acme.toml"])
+    assert "petai init DIR --file acme.toml" in capsys.readouterr().out
     template = tomllib.loads((tmp_path / "acme.toml").read_text())
-    (tmp_path / "acme.toml").write_text(tomli_w.dumps(template | {"name": "acme-q4"}))
+    template["scope"]["exclude"].append("192.168.1.1")
+    (tmp_path / "acme.toml").write_text(tomli_w.dumps(template))
 
     cli.main(["init", "acme", "--file", "acme.toml"])
-    assert "for engagement acme-q4" in capsys.readouterr().out
+    assert capsys.readouterr().out.strip() == f"initialised workspace {tmp_path / 'acme'}"
 
     monkeypatch.chdir(tmp_path / "acme")  # no --home and no -e from here on
     cli.main(["target", "add", "192.168.2.20"])
     assert capsys.readouterr().out.strip() == "TGT-0001"
     cli.main(["scope", "show"])
     shown = json.loads(capsys.readouterr().out)
-    assert list(shown) == ["id", "name", "created_at", "scope"]
-    assert shown["name"] == "acme-q4"
-    assert shown["scope"]["exclude"] == ["192.168.254.0/24"]
+    assert shown["exclude"] == ["192.168.254.0/24", "192.168.1.1"]
 
     template["scope"]["include"].append("192.168.4.0/24")
-    (tmp_path / "acme.toml").write_text(tomli_w.dumps(template | {"name": "acme-q4-ext"}))
+    (tmp_path / "acme.toml").write_text(tomli_w.dumps(template))
     cli.main(["scope", "update", "--file", "../acme.toml"])
     changed = json.loads(capsys.readouterr().out)
-    assert changed["old"]["name"] == "acme-q4"
-    assert "192.168.4.0/24" not in changed["old"]["scope"]["include"]
-    assert changed["new"]["name"] == "acme-q4-ext"
-    assert "192.168.4.0/24" in changed["new"]["scope"]["include"]
-    assert _engagement_events(tmp_path / "acme") == [
-        "engagement.created",
-        "engagement.scope_updated",
-        "engagement.renamed",
-    ]
+    assert "192.168.4.0/24" not in changed["old"]["include"]
+    assert "192.168.4.0/24" in changed["new"]["include"]
+    assert _engagement_events(tmp_path / "acme") == ["engagement.created", "engagement.scope_updated"]
+    with open_workspace(tmp_path / "acme", read_only=True) as ws:  # the folder's name is the engagement's
+        assert ws.db.one("SELECT name FROM engagements")["name"] == "acme"
 
     monkeypatch.chdir(tmp_path)
     cli.main(["destroy", "acme", "--yes"])
     assert not (tmp_path / "acme").exists()
-    assert (tmp_path / "acme.toml").exists()  # the engagement file is yours
+    assert (tmp_path / "acme.toml").exists()  # the scope file is yours
 
 
 def test_updating_from_an_unchanged_file_journals_nothing(workspace, tmp_path, capsys):
-    cli.main(["--home", str(workspace), "scope", "update", "--file", str(tmp_path / "engagement.toml")])
+    cli.main(["--home", str(workspace), "scope", "update", "--file", str(tmp_path / "scope.toml")])
     capsys.readouterr()
     assert _engagement_events(workspace) == ["engagement.created"]
 
@@ -209,12 +205,12 @@ def test_outside_any_workspace_commands_say_how_to_make_one(tmp_path, monkeypatc
 
 
 # -- init ----------------------------------------------------------------------------
-def test_a_new_workspace_needs_its_engagement_file(tmp_path, capsys):
+def test_a_new_workspace_needs_its_scope_file(tmp_path, capsys):
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["init", str(tmp_path / "ws")])
     assert exit_info.value.code == 2
     err = capsys.readouterr().err
-    assert "a new workspace needs its engagement" in err
+    assert "a new workspace needs its scope" in err
     assert HINT in err
     assert not (tmp_path / "ws").exists()
 
@@ -225,23 +221,23 @@ def test_init_upgrades_an_existing_workspace_without_a_file(workspace, capsys):
     assert _engagement_events(workspace) == ["engagement.created"]
 
 
-def test_a_workspace_holds_one_engagement(workspace, tmp_path, capsys):
-    other = engagement_file(tmp_path / "other.toml", name="other")
+def test_a_workspace_holds_one_scope(workspace, tmp_path, capsys):
+    other = scope_file(tmp_path / "other.toml", include=["10.1.0.0/16"])
     with pytest.raises(SystemExit) as exit_info:
         cli.main(["init", str(workspace), "--file", other])
     assert exit_info.value.code == 1
-    assert "already has engagement ENG-0001" in capsys.readouterr().err
+    assert "already has its scope" in capsys.readouterr().err
     assert len(_rows(workspace, "engagements")) == 1
 
 
-def test_init_adds_the_engagement_to_a_workspace_without_one(tmp_path, capsys):
+def test_init_adds_the_scope_to_a_workspace_without_one(tmp_path, capsys):
     home = tmp_path / "ws"
     initialize_workspace(home)  # e.g. upgraded from a release where it had none
-    cli.main(["init", str(home), "--file", engagement_file(tmp_path / "e.toml")])
-    assert "for engagement e (ENG-0001)" in capsys.readouterr().out
+    cli.main(["init", str(home), "--file", scope_file(tmp_path / "e.toml")])
+    assert capsys.readouterr().out.strip() == f"initialised workspace {home}"
 
 
-def test_without_an_engagement_commands_say_how_to_add_it(tmp_path):
+def test_without_a_scope_commands_say_how_to_add_it(tmp_path):
     home = tmp_path / "ws"
     initialize_workspace(home)
     with pytest.raises(SystemExit) as exit_info:
@@ -252,18 +248,18 @@ def test_without_an_engagement_commands_say_how_to_add_it(tmp_path):
 def test_workspaces_do_not_nest(workspace, tmp_path, capsys):
     inner = workspace / "inner"
     with pytest.raises(SystemExit) as exit_info:
-        cli.main(["init", str(inner), "--file", str(tmp_path / "engagement.toml")])
+        cli.main(["init", str(inner), "--file", str(tmp_path / "scope.toml")])
     assert exit_info.value.code == 1
     assert "is inside workspace" in capsys.readouterr().err
     assert not inner.exists()
 
 
-# -- engagement files ----------------------------------------------------------------
+# -- scope files ----------------------------------------------------------------
 def test_template_writes_the_file_without_a_workspace(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "open_workspace", lambda *_a, **_k: pytest.fail("template opened a workspace"))
     cli.main(["template", "--file", "acme.toml"])
-    assert (tmp_path / "acme.toml").read_text() == engagement_template()
+    assert (tmp_path / "acme.toml").read_text() == scope_template()
     assert "petai init DIR --file acme.toml" in capsys.readouterr().out
     assert list(tmp_path.iterdir()) == [tmp_path / "acme.toml"]
 
@@ -286,10 +282,10 @@ def test_template_needs_a_file(capsys):
 
 
 def _without_comments_reordered(template: str) -> str:
-    """The template's engagement written differently: no comments, other key order, extra spacing."""
+    """The template's scope written differently: no comments, other key order, extra spacing."""
     data = tomllib.loads(template)
     scope = dict(reversed(list(data["scope"].items())))
-    return "\n\n" + tomli_w.dumps({"scope": scope, "name": data["name"]})
+    return "\n\n" + tomli_w.dumps({"scope": scope})
 
 
 def _apply(home, command, path):
@@ -301,7 +297,7 @@ def _apply(home, command, path):
 @pytest.mark.parametrize("command", ["init", "update"])
 @pytest.mark.parametrize("variant", ["as written", "rewritten"])
 def test_unedited_template_is_refused(workspace, tmp_path, capsys, command, variant):
-    template = engagement_template()
+    template = scope_template()
     path = tmp_path / "template.toml"
     path.write_text(template if variant == "as written" else _without_comments_reordered(template))
     home = tmp_path / "new" if command == "init" else workspace
@@ -317,26 +313,28 @@ def test_unedited_template_is_refused(workspace, tmp_path, capsys, command, vari
 
 def test_any_real_change_to_the_template_is_accepted(tmp_path, capsys):
     path = tmp_path / "acme.toml"
-    path.write_text(engagement_template().replace('"192.168.3.0/24"', '"192.168.4.0/24"'))
+    path.write_text(scope_template().replace('"192.168.3.0/24"', '"192.168.4.0/24"'))
     cli.main(["init", str(tmp_path / "ws"), "--file", str(path)])
     cli.main(["--home", str(tmp_path / "ws"), "scope", "show"])
     shown = json.loads(capsys.readouterr().out.split("\n", 1)[1])
-    assert "192.168.4.0/24" in shown["scope"]["include"]
+    assert "192.168.4.0/24" in shown["include"]
 
 
 BAD_FILES = [
-    ("missing.toml", None, "cannot read engagement file"),
-    ("bad.toml", 'name = "e"\n[scope\n', "is not valid TOML"),
-    ("bad.toml", 'name = "e"\n[scope]\ninclude = "10.0.0.1"\n', "is not a valid engagement"),
-    ("bad.toml", '[scope]\ninclude = ["10.0.0.0/24"]\n', "is not a valid engagement"),
+    ("missing.toml", None, "cannot read scope file"),
+    ("bad.toml", "[scope\n", "is not valid TOML"),
+    ("bad.toml", '[scope]\ninclude = "10.0.0.1"\n', "is not a valid scope"),
+    ("bad.toml", 'include = ["10.0.0.0/24"]\n', "is not a valid scope"),  # no [scope] table
     # A misspelt key must not be ignored: "exlude" would leave a host in scope.
-    ("bad.toml", 'name = "e"\n[scope]\nexlude = ["10.0.0.1"]\n', "Extra inputs are not permitted"),
-    ("scope.json", '{"include": ["10.0.0.0/24"]}', "engagement files are TOML now"),
+    ("bad.toml", '[scope]\nexlude = ["10.0.0.1"]\n', "Extra inputs are not permitted"),
+    # Files from before scope files: the folder name replaced `name`.
+    ("old.toml", 'name = "e"\n[scope]\ninclude = ["10.0.0.0/24"]\n', "Delete the `name` line"),
+    ("scope.json", '{"include": ["10.0.0.0/24"]}', "scope files are TOML now"),
 ]
 
 
 @pytest.mark.parametrize(("filename", "content", "message"), BAD_FILES)
-def test_bad_engagement_file_creates_no_workspace(tmp_path, capsys, filename, content, message):
+def test_bad_scope_file_creates_no_workspace(tmp_path, capsys, filename, content, message):
     path = tmp_path / filename
     if content is not None:
         path.write_text(content)
@@ -351,7 +349,7 @@ def test_bad_engagement_file_creates_no_workspace(tmp_path, capsys, filename, co
 
 
 @pytest.mark.parametrize(("filename", "content", "message"), BAD_FILES)
-def test_bad_engagement_file_leaves_the_scope_unchanged(workspace, tmp_path, capsys, filename, content, message):
+def test_bad_scope_file_leaves_the_scope_unchanged(workspace, tmp_path, capsys, filename, content, message):
     path = tmp_path / filename
     if content is not None:
         path.write_text(content)
@@ -428,7 +426,7 @@ def test_destroy_refuses_while_a_scheduler_runs(workspace, tmp_path, monkeypatch
 def test_only_scheduling_reads_the_config(workspace, capsys):
     (workspace / "petai.toml").write_text("this is = = broken\n")
     cli.main(["--home", str(workspace), "scope", "show"])
-    assert json.loads(capsys.readouterr().out)["name"] == "e"
+    assert json.loads(capsys.readouterr().out)["include"] == ["10.0.0.0/8"]
     with pytest.raises(tomllib.TOMLDecodeError):
         cli.main(["--home", str(workspace), "run", "--fake"])
 
