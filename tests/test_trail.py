@@ -388,7 +388,7 @@ def test_critical_path_via_observation():
         "prompted_by": {
             "EXEC-B": ["OBS-001"],
         },
-        "obs_to_exec": {"OBS-001": "EXEC-A"},
+        "obs_to_exec": {"OBS-001": {"EXEC-A"}},
     }
     assert _extract_critical_path(data) == ["EXEC-A", "EXEC-B"]
 
@@ -404,7 +404,7 @@ def test_critical_path_with_dead_end_via_observation():
         "prompted_by": {
             "EXEC-C": ["OBS-001"],
         },
-        "obs_to_exec": {"OBS-001": "EXEC-A"},
+        "obs_to_exec": {"OBS-001": {"EXEC-A"}},
     }
     path = _extract_critical_path(data)
     assert path == ["EXEC-A", "EXEC-C"]
@@ -437,6 +437,102 @@ def test_render_path_shows_chain_and_steps():
 # ---------------------------------------------------------------------------
 # migration
 # ---------------------------------------------------------------------------
+
+
+def test_critical_path_goal_is_longest_chain():
+    """The goal is the exec with the longest backward chain, not the last chronologically."""
+    data = {
+        "executions": [
+            {"id": "EXEC-A"},
+            {"id": "EXEC-B"},
+            {"id": "EXEC-C"},  # goal: A -> B -> C (chain of 3)
+            {"id": "EXEC-D"},  # dead end, last chronologically
+        ],
+        "prompted_by": {
+            "EXEC-B": ["EXEC-A"],
+            "EXEC-C": ["EXEC-B"],
+            # EXEC-D has no prompted_by
+        },
+        "obs_to_exec": {},
+    }
+    path = _extract_critical_path(data)
+    assert path == ["EXEC-A", "EXEC-B", "EXEC-C"]
+    assert "EXEC-D" not in path
+
+
+def test_critical_path_multi_producer_observation():
+    """An observation with multiple producer executions — all should be on the path."""
+    data = {
+        "executions": [
+            {"id": "EXEC-A"},
+            {"id": "EXEC-B"},
+            {"id": "EXEC-C"},
+        ],
+        "prompted_by": {
+            "EXEC-C": ["OBS-001"],
+        },
+        "obs_to_exec": {"OBS-001": {"EXEC-A", "EXEC-B"}},
+    }
+    path = _extract_critical_path(data)
+    assert "EXEC-A" in path
+    assert "EXEC-B" in path
+    assert "EXEC-C" in path
+
+
+def test_orphaned_observation_fallback(tmp_path):
+    """An observation with no supports/contradicts edges gets a fallback via task lineage."""
+    case, _ = make_case(tmp_path)
+    eid = case.create_engagement("test", scope())
+    target = case.add_target(eid, "10.0.0.1")
+    tid = case.tasks.create(eid, TaskSpec(type="test.noop", objective="test"))
+    # Create an execution on that task
+    with case.db:
+        ex_id = case.db.next_id("EXEC")
+        case.db.session.add(
+            Execution(
+                id=ex_id,
+                task_id=tid,
+                engagement_id=eid,
+                target_id=target,
+                argv=["nmap", "10.0.0.1"],
+                purpose="scan",
+                status="completed",
+                created_at=time.time(),
+            )
+        )
+        case.artifacts.add_node(ex_id, "execution", eid, {"argv": ["nmap"]})
+    # Create an orphaned observation (no evidence -> no supports edges)
+    obs_id = case.knowledge.add_observation(
+        engagement_id=eid,
+        task_id=tid,
+        target_id=target,
+        statement="port 80 open",
+        kind="service",
+    )
+    # Create a second execution prompted by the orphaned observation
+    with case.db:
+        ex_id2 = case.db.next_id("EXEC")
+        case.db.session.add(
+            Execution(
+                id=ex_id2,
+                task_id=tid,
+                engagement_id=eid,
+                target_id=target,
+                argv=["curl", "http://10.0.0.1"],
+                purpose="check web",
+                because="saw port 80",
+                status="completed",
+                created_at=time.time(),
+            )
+        )
+        case.artifacts.add_node(ex_id2, "execution", eid, {"argv": ["curl"]})
+        case.artifacts.link(ex_id2, obs_id, "prompted_by")
+    # Run the trail report — critical path should include BOTH execs
+    trail_task = case.tasks.create(eid, TaskSpec(type="report.trail", objective="trail"))
+    runner = HandlerRunner(case.db, case.tasks, case.artifacts, case.knowledge)
+    result = asyncio.run(runner.run(case.tasks.get(trail_task)))
+    assert isinstance(result.outcome, Done)
+    assert result.outcome.result["critical_path"] == 2
 
 
 def test_migration_0003_adds_because_column(tmp_path):

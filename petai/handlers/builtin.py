@@ -341,7 +341,10 @@ async def report_draft(ctx: StepContext):
 
 
 def _extract_critical_path(data: dict[str, Any]) -> list[str]:
-    """Walk the prompted_by DAG backward from the last execution to find the causal chain.
+    """Walk the prompted_by DAG backward from the goal execution to find the causal chain.
+
+    The goal is the execution whose backward chain is longest — not necessarily
+    the last one chronologically (which could be cleanup or SIEM checks).
 
     Returns an ordered list of execution IDs that form the critical path — the
     steps that actually led to the goal.  Dead ends (executions not in the chain)
@@ -352,29 +355,94 @@ def _extract_critical_path(data: dict[str, Any]) -> list[str]:
         return []
 
     prompted_by = data["prompted_by"]  # exec_id -> [obs/exec ids]
-    obs_to_exec = data.get("obs_to_exec", {})  # obs_id -> exec_id that produced evidence
+    obs_to_exec = data.get("obs_to_exec", {})  # obs_id -> set[str] of exec_ids
     exec_ids = {e["id"] for e in execs}
 
-    # Walk backward from the last execution
-    on_path: set[str] = set()
-    stack = [execs[-1]["id"]]
-    while stack:
-        node = stack.pop()
-        if node in on_path:
-            continue
-        if node in exec_ids:
-            on_path.add(node)
-        refs = prompted_by.get(node, [])
-        for ref in refs:
-            if ref in exec_ids:
-                # Direct execution reference
-                stack.append(ref)
-            elif ref in obs_to_exec:
-                # Observation — trace back to the execution that produced it
-                stack.append(obs_to_exec[ref])
+    def _walk_back(start_id: str) -> set[str]:
+        on_path: set[str] = set()
+        stack = [start_id]
+        while stack:
+            node = stack.pop()
+            if node in on_path:
+                continue
+            if node in exec_ids:
+                on_path.add(node)
+            for ref in prompted_by.get(node, []):
+                if ref in exec_ids:
+                    stack.append(ref)
+                elif ref in obs_to_exec:
+                    stack.extend(obs_to_exec[ref])
+        return on_path
 
-    # Return in chronological order
+    # Pick the goal: execution with the deepest backward chain.
+    # On ties prefer the chronologically later execution.
+    best_id = execs[0]["id"]
+    best_depth = 0
+    for e in execs:
+        depth = len(_walk_back(e["id"]))
+        if depth >= best_depth:
+            best_depth = depth
+            best_id = e["id"]
+
+    on_path = _walk_back(best_id)
     return [e["id"] for e in execs if e["id"] in on_path]
+
+
+def _render_step(
+    e: dict[str, Any],
+    step: int,
+    prompted_by: dict[str, list[str]],
+    obs_map: dict[str, dict],
+    outputs: dict[str, dict[str, str]],
+    *,
+    suffix: str = "",
+) -> list[str]:
+    """Render a single execution step as Markdown lines.
+
+    ``suffix`` is appended to the step heading (e.g. target label in path view).
+    Shared by both the full trail and the critical-path renderers.
+    """
+    lines: list[str] = []
+    ex_id = e["id"]
+    argv = e.get("argv", [])
+    cmd = " ".join(argv) if argv else "(no command)"
+    status = e.get("status", "?")
+    exit_code = e.get("exit_code")
+    purpose = e.get("purpose", "")
+    because = e.get("because", "")
+
+    lines.append(f"### Step {step}: `{ex_id}`{suffix}\n")
+
+    if purpose:
+        lines.append(f"**Purpose:** {purpose}\n")
+    if because:
+        lines.append(f"**Because:** {because}\n")
+
+    refs = prompted_by.get(ex_id, [])
+    if refs:
+        ref_parts = []
+        for ref in refs:
+            if ref in obs_map:
+                obs = obs_map[ref]
+                ref_parts.append(f"- `{ref}` — {obs['statement']}")
+            else:
+                ref_parts.append(f"- `{ref}`")
+        lines.append("**Prompted by:**\n" + "\n".join(ref_parts) + "\n")
+
+    lines.append(f"**Command:**\n```\n{cmd}\n```\n")
+    lines.append(f"**Status:** {status}")
+    if exit_code is not None:
+        lines[-1] += f" (exit {exit_code})"
+    lines.append("")
+
+    out = outputs.get(ex_id, {})
+    if out.get("stdout"):
+        lines.append("**stdout:**\n```\n" + out["stdout"].rstrip() + "\n```\n")
+    if out.get("stderr"):
+        lines.append("**stderr:**\n```\n" + out["stderr"].rstrip() + "\n```\n")
+
+    lines.append("---\n")
+    return lines
 
 
 def _render_trail(data: dict[str, Any]) -> str:
@@ -412,50 +480,7 @@ def _render_trail(data: dict[str, Any]) -> str:
 
         for e in group:
             step += 1
-            ex_id = e["id"]
-            argv = e.get("argv", [])
-            # Reconstruct the command line from argv (placeholders, not values).
-            cmd = " ".join(argv) if argv else "(no command)"
-            status = e.get("status", "?")
-            exit_code = e.get("exit_code")
-            purpose = e.get("purpose", "")
-            because = e.get("because", "")
-
-            lines.append(f"### Step {step}: `{ex_id}`\n")
-
-            if purpose:
-                lines.append(f"**Purpose:** {purpose}\n")
-
-            if because:
-                lines.append(f"**Because:** {because}\n")
-
-            # Prompted-by references
-            refs = prompted_by.get(ex_id, [])
-            if refs:
-                ref_parts = []
-                for ref in refs:
-                    if ref in obs_map:
-                        obs = obs_map[ref]
-                        ref_parts.append(f"- `{ref}` — {obs['statement']}")
-                    else:
-                        # Execution or other node — just cite the ID
-                        ref_parts.append(f"- `{ref}`")
-                lines.append("**Prompted by:**\n" + "\n".join(ref_parts) + "\n")
-
-            lines.append(f"**Command:**\n```\n{cmd}\n```\n")
-            lines.append(f"**Status:** {status}")
-            if exit_code is not None:
-                lines[-1] += f" (exit {exit_code})"
-            lines.append("")
-
-            # Full output
-            out = outputs.get(ex_id, {})
-            if out.get("stdout"):
-                lines.append("**stdout:**\n```\n" + out["stdout"].rstrip() + "\n```\n")
-            if out.get("stderr"):
-                lines.append("**stderr:**\n```\n" + out["stderr"].rstrip() + "\n```\n")
-
-            lines.append("---\n")
+            lines.extend(_render_step(e, step, prompted_by, obs_map, outputs))
 
     return "\n".join(lines)
 
@@ -485,52 +510,12 @@ def _render_path(data: dict[str, Any], path_ids: list[str]) -> str:
     lines.append(f"**Chain:** {chain}\n")
 
     for step, e in enumerate(path_execs, 1):
-        ex_id = e["id"]
-        argv = e.get("argv", [])
-        cmd = " ".join(argv) if argv else "(no command)"
-        status = e.get("status", "?")
-        exit_code = e.get("exit_code")
-        purpose = e.get("purpose", "")
-        because = e.get("because", "")
         target_id = e.get("target_id")
-
-        target_label = ""
+        suffix = ""
         if target_id and target_id in targets:
             t = targets[target_id]
-            target_label = f" on {t.get('name', target_id)} (`{t.get('address', '?')}`)"
-
-        lines.append(f"### Step {step}: `{ex_id}`{target_label}\n")
-
-        if purpose:
-            lines.append(f"**Purpose:** {purpose}\n")
-
-        if because:
-            lines.append(f"**Because:** {because}\n")
-
-        refs = prompted_by.get(ex_id, [])
-        if refs:
-            ref_parts = []
-            for ref in refs:
-                if ref in obs_map:
-                    obs = obs_map[ref]
-                    ref_parts.append(f"- `{ref}` — {obs['statement']}")
-                else:
-                    ref_parts.append(f"- `{ref}`")
-            lines.append("**Prompted by:**\n" + "\n".join(ref_parts) + "\n")
-
-        lines.append(f"**Command:**\n```\n{cmd}\n```\n")
-        lines.append(f"**Status:** {status}")
-        if exit_code is not None:
-            lines[-1] += f" (exit {exit_code})"
-        lines.append("")
-
-        out = outputs.get(ex_id, {})
-        if out.get("stdout"):
-            lines.append("**stdout:**\n```\n" + out["stdout"].rstrip() + "\n```\n")
-        if out.get("stderr"):
-            lines.append("**stderr:**\n```\n" + out["stderr"].rstrip() + "\n```\n")
-
-        lines.append("---\n")
+            suffix = f" on {t.get('name', target_id)} (`{t.get('address', '?')}`)"
+        lines.extend(_render_step(e, step, prompted_by, obs_map, outputs, suffix=suffix))
 
     return "\n".join(lines)
 

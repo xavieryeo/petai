@@ -144,34 +144,56 @@ class HandlerRunner:
                 obs_map = {}
                 for obs in s.scalars(select(Observation).where(Observation.id.in_(all_obs_ids))):
                     obs_map[obs.id] = {"id": obs.id, "statement": obs.statement, "kind": obs.kind}
-                # Reverse lookup: observation -> execution that produced evidence for it.
-                # Chain: EXEC --produced--> ART --supports--> OBS
-                obs_to_exec: dict[str, str] = {}
+                # Reverse lookup: observation -> set of executions that produced
+                # evidence for it.  Chain: EXEC --produced--> ART --supports/contradicts--> OBS
+                obs_to_exec: dict[str, set[str]] = {}
                 if all_obs_ids:
-                    # ART --supports--> OBS  =>  for each OBS find its ART
-                    art_obs = {}
+                    # ART --supports/contradicts--> OBS  =>  for each OBS find its ART(s)
+                    art_obs: dict[str, set[str]] = {}
                     for row in s.execute(
                         select(Edge.source_id, Edge.destination_id).where(
                             Edge.destination_id.in_(all_obs_ids),
-                            Edge.relationship == "supports",
+                            Edge.relationship.in_(("supports", "contradicts")),
                         )
                     ):
-                        art_obs[row[1]] = row[0]  # obs -> art
+                        art_obs.setdefault(row[1], set()).add(row[0])
                     # EXEC --produced--> ART  =>  for each ART find its EXEC
-                    art_ids = set(art_obs.values())
-                    if art_ids:
+                    all_art_ids = {aid for aids in art_obs.values() for aid in aids}
+                    art_to_exec: dict[str, str] = {}
+                    if all_art_ids:
                         for row in s.execute(
                             select(Edge.source_id, Edge.destination_id).where(
-                                Edge.destination_id.in_(art_ids),
+                                Edge.destination_id.in_(all_art_ids),
                                 Edge.relationship == "produced",
                             )
                         ):
-                            art_id = row[1]
-                            exec_id = row[0]
-                            # Map through: obs -> art -> exec
-                            for obs_id, a_id in art_obs.items():
-                                if a_id == art_id:
-                                    obs_to_exec[obs_id] = exec_id
+                            art_to_exec[row[1]] = row[0]
+                    # Map through: obs -> art(s) -> exec(s)
+                    for obs_id, a_ids in art_obs.items():
+                        exec_set = {art_to_exec[a] for a in a_ids if a in art_to_exec}
+                        if exec_set:
+                            obs_to_exec[obs_id] = exec_set
+                    # Fallback for orphaned observations (no supports/contradicts
+                    # edges): trace via Observation.task_id -> most recent execution
+                    # on that task that was created before the observation.
+                    orphaned = all_obs_ids - obs_to_exec.keys()
+                    if orphaned:
+                        task_execs: dict[str, list[tuple[float, str]]] = {}
+                        for e in execs:
+                            task_execs.setdefault(e["task_id"], []).append(
+                                (e["created_at"], e["id"])
+                            )
+                        for obs in s.scalars(
+                            select(Observation).where(Observation.id.in_(orphaned))
+                        ):
+                            if obs.task_id and obs.task_id in task_execs:
+                                prior = [
+                                    eid
+                                    for ts, eid in task_execs[obs.task_id]
+                                    if ts < obs.created_at
+                                ]
+                                if prior:
+                                    obs_to_exec[obs.id] = {prior[-1]}
             # Read output text for each execution's artifacts
             outputs: dict[str, dict[str, str]] = {}
             for e in execs:
