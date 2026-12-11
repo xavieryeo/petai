@@ -35,7 +35,7 @@ Storage: `petai.db` (SQLite WAL, authoritative), `artifacts/sha256/..` (immutabl
 
 Application code reaches the database through SQLAlchemy models (`petai/orm.py`). Every access runs in an explicit transaction: `with db:` for writes (`BEGIN IMMEDIATE`, nestable) and `with db.read():` for reads. The session never starts one by itself, so a query outside both fails instead of holding a lock or losing a write. Each transaction ends with the session cleared, so a long-running scheduler always reads current rows, including changes made by the CLI. Services return plain dicts with JSON columns decoded; those are copies, so callers can change them and pass them back. The raw `db.execute`, `db.one` and `db.all` helpers remain for tests and diagnostics, and a test keeps them out of application code.
 
-Alembic owns the schema (`petai/migrations/versions/`). `petai init` applies migrations in-process under the workspace lock; there is no `alembic.ini`. Revision `0001` is the initial schema. To change the schema, write a revision in `petai/migrations/versions/` with `down_revision` set to the current head and update the models; `tests/test_orm.py` fails if the models and the migrated schema differ. A workspace at an older revision must be migrated with `petai init` before other commands open it, and one at a revision this release does not know is refused unchanged.
+Alembic owns the schema (`petai/migrations/versions/`). `petai init` applies migrations in-process under the workspace lock; there is no `alembic.ini`. Revision `0001` is the initial schema. Revision `0002` makes a workspace hold one engagement: it drops engagement archiving, and refuses, unchanged, a workspace with more than one engagement; purge the ones you no longer need with the previous release (`petai -e ENG engagement delete --purge --yes`) first. To change the schema, write a revision in `petai/migrations/versions/` with `down_revision` set to the current head and update the models; `tests/test_orm.py` fails if the models and the migrated schema differ. A workspace at an older revision must be migrated with `petai init` before other commands open it, and one at a revision this release does not know is refused unchanged.
 
 ### Workspace and run lifecycle
 
@@ -56,8 +56,10 @@ from petai.bootstrap import build_scheduler
 from petai.tasks import TaskRegistry
 from petai.workspace import initialize_workspace, open_workspace
 
-home = Path("engagement")
+home = Path("lab")
 initialize_workspace(home)  # explicit setup/upgrade, not part of normal opens
+# `petai init lab --file lab.toml` also creates the engagement:
+# EngagementService(ws.db).create_engagement(name, scope)
 
 with open_workspace(home, read_only=True) as ws:
     tasks = TaskRegistry(ws.db).list()
@@ -77,11 +79,10 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then run 
 
 ```bash
 uv sync --locked
-export PETAI_HOME=./engagement
-uv run petai init                            # writes petai.toml with concurrency defaults
-uv run petai engagement template --file lab.toml   # writes a commented template; edit it first
-uv run petai engagement create --file lab.toml
-uv run petai target add 10.10.10.5
+uv run petai template --file lab.toml        # writes a commented engagement file; edit it first
+uv run petai init lab --file lab.toml        # a workspace for this engagement, with petai.toml defaults
+cd lab                                       # commands find the workspace from here, or any folder inside it
+uv run petai target add 192.168.2.20
 uv run petai task add --type recon.port_scan --target TGT-0001 --objective "Enumerate services"
 uv run petai task add --type report.draft --depends TASK-0001 --objective "Report"
 uv run petai run                 # Claude; `uv run petai run --fake` for a dry run
@@ -93,11 +94,14 @@ uv run petai explain TASK-0002    # why it ran when it did, which model, every t
 uv run petai lineage OBS-0003     # provenance back to raw output, execution and task
 uv run petai metrics             # queue waits, fairness, tokens, retries, denials
 uv run petai export              # Obsidian-compatible notes
+cd .. && uv run petai destroy lab --yes   # when the engagement is finished
 ```
 
-Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds an engagement's name and rules of engagement. `petai engagement template --file FILE` writes a commented template ([`petai/templates/engagement.toml`](petai/templates/engagement.toml)) and never overwrites a file. `create` and `update` refuse the template until it is edited, and every `create` error points to `template`; the check compares the parsed engagement, so comments, spacing and key order do not matter. `petai engagement update --file FILE` makes an engagement match its edited file and journals what changed; `petai engagement show` prints the stored engagement. The workspace database stays the source of truth. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
+A workspace is one engagement: its scope, targets, tasks, journal and artifacts in one folder. Commands find the workspace the way git finds a repository, in the current folder or the nearest folder above it; `--home DIR` or `$PETAI_HOME` choose one explicitly. Workspaces cannot be nested.
 
-`petai -e ENG-0001 engagement delete` archives an engagement: its data stays, but it drops out of `engagement list` (`--archived` shows it), is never the default engagement, and refuses new targets, tasks (including agents' child tasks) and scope changes until `petai -e ENG-0001 engagement restore`. Add `--purge` to remove the engagement and everything recorded under it instead: targets, tasks, executions, invocations, observations and evidence, artifact nodes and edges, and blobs no other engagement uses. The journal is kept, and gains an `engagement.purged` event with the name, scope and what was removed. Delete only ever acts on the engagement named by `-e`, shows what it would change and changes nothing until you add `--yes`, refuses while the engagement has unfinished tasks, and refuses while a scheduler holds the workspace lock: stop `petai run` first. Only the CLI deletes: no handler capability archives or purges an engagement.
+Files you edit are TOML: `petai.toml` configures the workspace, and an engagement file holds the engagement's name and rules of engagement. `petai template --file FILE` writes a commented one ([`petai/templates/engagement.toml`](petai/templates/engagement.toml)) and never overwrites a file. `petai init DIR --file FILE` creates the workspace with its engagement, and `petai scope update --file FILE` makes the engagement match its edited file and journals what changed; `petai scope show` prints the stored engagement. Both refuse the template until it is edited, comparing the parsed engagement, so comments, spacing and key order do not matter, and every `init` error points to `petai template`. The workspace database stays the source of truth; the engagement file stays yours and is never copied into the workspace. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
+
+When an engagement is finished, `petai destroy DIR` shows what it would delete and `--yes` deletes it. It removes only what PETAI created (`petai.db`, `petai.toml`, `artifacts/`, `exports/`), keeps any other files and the folder that holds them, refuses a folder that is not a workspace, a symbolic link, or the folder you are in, and refuses while a scheduler holds the workspace lock: stop `petai run` first.
 
 Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.investigate` (a loop of model reasoning, a policy-checked command and evidence-cited observations), `review.finding`, `report.draft`.
 

@@ -78,7 +78,6 @@ class Engagement(Base):
     name: Mapped[str] = mapped_column(Text)
     scope_json: Mapped[str] = mapped_column(Text)
     created_at: Mapped[float] = mapped_column(REAL)
-    archived_at: Mapped[float | None] = mapped_column(REAL)  # set by `engagement delete`; NULL is active
 
 
 class Target(Base):

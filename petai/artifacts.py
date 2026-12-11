@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, func, literal, select
+from sqlalchemy import func, literal, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .db import Database
@@ -61,25 +61,6 @@ class ArtifactStore:
                 .on_conflict_do_nothing()
             )
         return digest
-
-    def remove_unreferenced_blobs(self) -> int:
-        """Delete blobs that no artifact refers to, rows and files; return how many.
-
-        Blobs are shared by content, so this runs after a purge rather than deleting
-        an engagement's blobs directly. Callers hold the workspace lock, so no
-        scheduler is writing a blob whose artifact is not yet recorded.
-        """
-        sha256 = func.json_extract(Node.meta, "$.sha256")
-        referenced = select(sha256).where(Node.type == "artifact", sha256.is_not(None))
-        with self.db:
-            s = self.db.session
-            orphans = s.execute(
-                select(Blob.content_hash, Blob.storage_path).where(Blob.content_hash.not_in(referenced))
-            ).all()
-            s.execute(delete(Blob).where(Blob.content_hash.in_([digest for digest, _ in orphans])))
-        for _, storage_path in orphans:
-            (self.root / storage_path).unlink(missing_ok=True)
-        return len(orphans)
 
     def read_bytes(self, artifact_id: str) -> bytes:
         meta = self.get(artifact_id)
