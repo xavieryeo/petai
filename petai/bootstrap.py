@@ -22,6 +22,7 @@ from .reasoning import ReasoningRunner
 from .recovery import RecoveryService
 from .router import ModelRouter
 from .scheduler import Scheduler
+from .secrets import SecretStore
 from .skill_registry import SkillRegistry
 from .tasks import TaskRegistry
 from .workspace import Workspace
@@ -41,6 +42,7 @@ def build_scheduler(
     fake: bool = False,
     providers: Mapping[str, Provider] | None = None,
     factories: Mapping[str, ProviderFactory] | None = None,
+    secrets_path: str | Path | None = None,
 ) -> Scheduler:
     """Build a fresh run. Supplied adapter objects remain owned by the caller.
 
@@ -67,7 +69,8 @@ def build_scheduler(
     tasks = TaskRegistry(db)
     engagements = EngagementService(db)
     provider_state = ProviderStateStore(db)
-    authorization = ExecutionAuthorization(db, tasks, engagements)
+    secrets = SecretStore(secrets_path)
+    authorization = ExecutionAuthorization(db, tasks, engagements, secrets)
     governor = ResourceGovernor(config.concurrency, config.providers, provider_state)
     skills_root = Path(os.environ.get("PETAI_SKILLS", Path(__file__).resolve().parent.parent / "skills"))
     skills = SkillRegistry(skills_root)
@@ -78,12 +81,12 @@ def build_scheduler(
         reasoning=ReasoningRunner(
             db,
             artifacts,
-            ContextResolver(db, artifacts, knowledge, config.context),
+            ContextResolver(db, artifacts, knowledge, config.context, secrets),
             engagements.scope,
             registry,
             skills,
         ),
-        executor=Executor(db, artifacts, authorization),
+        executor=Executor(db, artifacts, authorization, secrets),
         authorization=authorization,
         provider_state=provider_state,
     )

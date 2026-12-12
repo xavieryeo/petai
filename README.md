@@ -101,6 +101,22 @@ A workspace is one engagement: its scope, targets, tasks, journal and artifacts 
 
 Files you edit are TOML: `petai.toml` configures the workspace, and a scope file holds its rules of engagement in a `[scope]` table. The workspace folder's name is the engagement's name. `petai template --file FILE` writes a commented scope file ([`petai/templates/scope.toml`](petai/templates/scope.toml)) and never overwrites a file. `petai init DIR --file FILE` creates the workspace with its scope, and `petai scope update --file FILE` makes the scope match its edited file and journals what changed; `petai scope show` prints the stored scope. Both refuse the template until it is edited, comparing the parsed scope, so comments, spacing and key order do not matter, and every `init` error points to `petai template`. The workspace database stays the source of truth; the scope file stays yours and is never copied into the workspace. Files from before scope files had a `name`; delete that line. Unknown keys in a scope are errors, so a misspelt `exclude` cannot silently leave a host in scope.
 
+## Secrets
+
+Credentials live in a TOML file that stays yours, like the scope file: PETAI never copies a secret's value into the database, the journal, artifacts or the model's context. A reasoning agent sees a secret's name, its host binding and a hint, and refers to it by placeholder; the real value is spliced into the command's argv only as the process is spawned, and redacted back out of the command's output.
+
+```toml
+# secrets.toml — pass it with `petai run --secrets secrets.toml`, or set $PETAI_SECRETS.
+smb_guest = "guest"                     # bare form: usable on any in-scope host
+
+[elk_pass]                              # table form: confined to its hosts
+value = "paste-the-discovered-password-here"
+hosts = ["192.168.193.155"]             # a host-bound secret can go nowhere else
+hint  = "elastic superuser for the SIEM"
+```
+
+An agent uses one by putting `${secret:NAME}` in a command argument, e.g. `curl -u elastic:${secret:elk_pass} https://192.168.193.155:9200/...`. The stored command keeps the `${secret:...}` placeholder; only the child process receives the value. A reference to a host-bound secret in a command that names any host outside its binding is denied and journalled the same way an out-of-scope host is, so the SIEM credential can never be sent to the box you are attacking. An unknown secret name is denied too — and because the file is re-read on every attempt, a credential discovered mid-engagement is usable as soon as you add it to the file; the task retries and picks it up. `petai secret list --file secrets.toml` prints the names, bindings and hints, never the values. Unknown keys and a missing `value` are errors, so a misspelt `host` cannot silently widen where a credential may be sent.
+
 When an engagement is finished, `petai destroy DIR` shows what it would delete and `--yes` deletes it. It removes only what PETAI created (`petai.db`, `petai.toml`, `artifacts/`, `exports/`), keeps any other files and the folder that holds them, refuses a folder that is not a workspace, a symbolic link, or the folder you are in, and refuses while a scheduler holds the workspace lock: stop `petai run` first.
 
 Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.investigate` (a loop of model reasoning, a policy-checked command and evidence-cited observations), `review.finding`, `report.draft`, and `report.osai` (deterministic, incremental OSAI report generation).
@@ -178,7 +194,7 @@ A validated `review.finding` also spawns `report.osai`, producing a fresh report
 
 **Verdict: plausible, but currently unproven for the real OSAI exam.** The repository has useful orchestration, skill loading, multi-host context, and report generation. It does not yet have a demonstrated passing engagement. **Do not treat feature presence, passing unit tests, or a polished report as evidence of exam readiness.**
 
-Current validation is **185 passing tests** and local mocked-provider tests. There has been no live external-model assessment or complete mixed AI/AD mock exam.
+Current validation is **226 passing tests** and local mocked-provider tests. There has been no live external-model assessment or complete mixed AI/AD mock exam.
 
 Strict blockers:
 

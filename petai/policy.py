@@ -48,6 +48,13 @@ class PolicyEngine:
             return False
         return self._matches(host, self.scope.include) and not self._matches(host, self.scope.exclude)
 
+    @classmethod
+    def host_matches(cls, host: str, rules: list[str]) -> bool:
+        """Does a host fall within a list of IP/CIDR/glob rules? Shared by scope
+        checks and by secret host bindings, so both read a host the same way."""
+        host = host.strip().strip("[]").lower()
+        return bool(host) and cls._matches(host, rules)
+
     @staticmethod
     def _matches(host: str, rules: list[str]) -> bool:
         try:

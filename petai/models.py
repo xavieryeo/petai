@@ -98,6 +98,8 @@ class ExecJob(BaseModel):
     kind: Literal["exec"] = "exec"
     argv: list[str]
     purpose: str
+    because: str | None = None
+    prompted_by: list[str] = Field(default_factory=list)
     timeout_s: float = 300
     idempotent: bool = False
 

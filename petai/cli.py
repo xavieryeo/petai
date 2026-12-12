@@ -13,6 +13,7 @@ from pathlib import Path
 from .artifacts import ArtifactStore
 from .bootstrap import build_scheduler
 from .db import Database, SchemaError
+from .secrets import SecretStore, SecretsError
 from .engagements import (
     EngagementExists,
     EngagementService,
@@ -196,7 +197,8 @@ def cmd_task(args):
 
 async def run_workspace(args):
     with open_workspace(_home(args)) as workspace:
-        scheduler = build_scheduler(workspace, fake=args.fake)
+        secrets_path = args.secrets or os.environ.get("PETAI_SECRETS")
+        scheduler = build_scheduler(workspace, fake=args.fake, secrets_path=secrets_path)
         return await scheduler.run(
             until_idle=not args.watch, max_seconds=args.max_seconds, force_recover=args.force_recover
         )
@@ -204,6 +206,16 @@ async def run_workspace(args):
 
 def cmd_run(args):
     _print_json(asyncio.run(run_workspace(args)))
+
+
+def cmd_secret(args):
+    path = args.file or os.environ.get("PETAI_SECRETS")
+    if not path:
+        sys.exit("provide the secrets file with --file or $PETAI_SECRETS")
+    try:
+        _print_json(SecretStore(path).listing())
+    except SecretsError as exc:
+        sys.exit(f"secrets file: {exc}")
 
 
 def cmd_obs(args):
@@ -352,7 +364,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="reclaim running tasks whose leases have not expired; only after confirming the old scheduler stopped",
     )
+    r.add_argument(
+        "--secrets",
+        help="secrets file; values are resolved into commands at run time. Defaults to $PETAI_SECRETS.",
+    )
     r.set_defaults(fn=cmd_run)
+
+    se = sub.add_parser("secret", help="the engagement's secrets file (names and bindings only; never values)")
+    se.add_argument("action", choices=["list"])
+    se.add_argument("--file", help="secrets file; or $PETAI_SECRETS")
+    se.set_defaults(fn=cmd_secret)
 
     o = sub.add_parser("obs")
     o.add_argument("action", choices=["list", "show", "review", "validate", "reject"])

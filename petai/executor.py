@@ -11,9 +11,10 @@ from contextlib import suppress
 from dataclasses import dataclass
 
 from .artifacts import ArtifactStore
-from .authorization import AuthorizedExecution, ExecutionAuthorization
+from .authorization import AuthorizationDenied, AuthorizedExecution, ExecutionAuthorization
 from .db import Database
 from .orm import Execution
+from .secrets import SecretStore, SecretsError
 
 
 @dataclass
@@ -28,10 +29,17 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, db: Database, artifacts: ArtifactStore, authorization: ExecutionAuthorization):
+    def __init__(
+        self,
+        db: Database,
+        artifacts: ArtifactStore,
+        authorization: ExecutionAuthorization,
+        secrets: SecretStore | None = None,
+    ):
         self.db = db
         self.artifacts = artifacts
         self.authorization = authorization
+        self.secrets = secrets or SecretStore(None)
         self._processes: dict[int, asyncio.subprocess.Process] = {}
 
     def record_denied(
@@ -65,6 +73,15 @@ class Executor:
         task_id, engagement_id, target_id = request.task_id, request.engagement_id, request.target_id
         job = request.job
         argv, purpose, timeout_s = job.argv, job.purpose, job.timeout_s
+        because, prompted_by = job.because, job.prompted_by
+        # Splice secret values in now, after authority is revalidated and before
+        # anything is recorded, so a vanished credential leaves no execution row.
+        # `argv` keeps the ${secret:...} placeholders everywhere it is stored;
+        # `resolved` holds real values and reaches only the child process.
+        try:
+            resolved, used_secrets = self.secrets.resolve(argv)
+        except SecretsError as exc:
+            raise AuthorizationDenied(f"secret resolution failed: {exc}") from exc
         with self.db:
             self.authorization.consume(request)
             ex_id = self.db.next_id("EXEC")
@@ -76,12 +93,18 @@ class Executor:
                     target_id=target_id,
                     argv=argv,
                     purpose=purpose,
+                    because=because,
                     status="requested",
                     created_at=time.time(),
                 )
             )
-            self.artifacts.add_node(ex_id, "execution", engagement_id, {"argv": argv, "purpose": purpose})
+            meta = {"argv": argv, "purpose": purpose}
+            if because:
+                meta["because"] = because
+            self.artifacts.add_node(ex_id, "execution", engagement_id, meta)
             self.artifacts.link(task_id, ex_id, "performed")
+            for ref in prompted_by:
+                self.artifacts.link(ex_id, ref, "prompted_by")
         start = time.time()
         proc = None
         cancelled = False
@@ -89,7 +112,7 @@ class Executor:
         # Keep ownership if cancellation arrives while asyncio is spawning.
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
-                *argv,
+                *resolved,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -135,6 +158,10 @@ class Executor:
         finally:
             if proc is not None:
                 self._processes.pop(proc.pid, None)
+        # Redact any resolved secret that the command echoed back, so a value
+        # never lands in an artifact (and so never in context or an export).
+        out = self.secrets.redact(out, used_secrets)
+        err = self.secrets.redact(err, used_secrets)
         stdout_art = self.artifacts.put(
             out,
             type="command_output",

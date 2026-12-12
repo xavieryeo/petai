@@ -11,6 +11,7 @@ from .config import ContextConfig
 from .db import Database
 from .knowledge import KnowledgeBase
 from .orm import Execution, Target, Task
+from .secrets import SecretStore
 
 _SHARED_KINDS = ("credential", "access", "route", "chain", "proof", "action")
 
@@ -22,11 +23,13 @@ class ContextResolver:
         artifacts: ArtifactStore,
         knowledge: KnowledgeBase,
         config: ContextConfig | None = None,
+        secrets: SecretStore | None = None,
     ):
         self.db = db
         self.artifacts = artifacts
         self.knowledge = knowledge
         self.config = config or ContextConfig()
+        self.secrets = secrets or SecretStore(None)
 
     def build(  # noqa: C901 - context assembly intentionally keeps related policy in one place.
         self, task: dict[str, Any], *, scope: dict[str, Any], extra: dict[str, Any] | None = None
@@ -123,6 +126,7 @@ class ContextResolver:
             "recent_executions": executions,
             "relevant_evidence": refs,
             "supplied_artifact_ids": supplied_artifact_ids,
+            "available_secrets": self.secrets.context_entries(),
             "params": task["params"],
             "remaining_budget": _remaining(task),
             **(extra or {}),
