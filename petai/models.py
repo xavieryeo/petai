@@ -89,6 +89,9 @@ class ReasonJob(BaseModel):
     instruction: str
     response_schema: dict[str, Any] | None = None  # JSON schema for structured output
     extra_context: dict[str, Any] = Field(default_factory=dict)
+    skills: list[str] = Field(default_factory=list)
+    provider: str | None = None
+    model: str | None = None
 
 
 class ExecJob(BaseModel):

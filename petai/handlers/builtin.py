@@ -63,7 +63,14 @@ async def port_scan(ctx: StepContext):
                             ),
                             priority=ctx.task["priority"] - 5,
                             budget=Budget(max_invocations=4, max_executions=3),
-                            params={"port": svc["port"], "protocol": svc["protocol"], "max_depth": 1},
+                            params={
+                                "port": svc["port"],
+                                "protocol": svc["protocol"],
+                                "max_depth": 1,
+                                "skills": ctx.params.get("skills", []),
+                                "provider": ctx.params.get("provider"),
+                                "model": ctx.params.get("model"),
+                            },
                             context_refs=[last["stdout_artifact"]],
                             idempotency_key=f"triage:{target['id']}:{svc['protocol']}/{svc['port']}",
                         )
@@ -118,8 +125,23 @@ INVESTIGATE_SCHEMA: dict[str, Any] = {
                 "required": ["statement", "kind", "evidence"],
                 "properties": {
                     "statement": {"type": "string"},
-                    "kind": {"type": "string", "enum": ["fact", "service", "finding", "note"]},
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "fact",
+                            "service",
+                            "finding",
+                            "note",
+                            "credential",
+                            "access",
+                            "route",
+                            "chain",
+                            "action",
+                            "proof",
+                        ],
+                    },
                     "confidence": {"type": "number"},
+                    "data": {"type": "object"},
                     "evidence": {
                         "type": "array",
                         "items": {
@@ -143,6 +165,7 @@ INVESTIGATE_SCHEMA: dict[str, Any] = {
                 "purpose": {"type": "string"},
                 "objectives": {"type": "array", "items": {"type": "string"}},
                 "summary": {"type": "string"},
+                "revalidate": {"type": "boolean"},
             },
         },
     },
@@ -155,7 +178,8 @@ INVESTIGATE_INSTRUCTION = """Work towards the task objective.
    - "exec": a single command as argv (no shell), naming only hosts in scope.
    - "spawn": list narrower sub-objectives for separate tasks (only if genuinely independent).
    - "done": the objective is met or cannot be advanced; give a short summary.
-Prefer the least intrusive action that answers the question. Do not repeat a command already in recent_executions."""
+Prefer the least intrusive action that answers the question. Do not repeat a successful command; set revalidate=true only when repeating it is needed to reconfirm a result.
+Use credential/access/route/chain/action/proof observations with structured data for cross-host state, secret references, access levels, and proof files."""
 
 
 @handler("agent.investigate")
@@ -166,12 +190,14 @@ async def investigate(ctx: StepContext):
         out = last["structured"] or {}
         rejected = []
         for o in out.get("observations", []):
+            kind = o.get("kind", "fact")
             try:
                 ctx.observe(
                     o["statement"],
-                    kind=o.get("kind", "fact"),
+                    kind=kind,
+                    data=o.get("data"),
                     confidence=o.get("confidence"),
-                    status="candidate",
+                    status="observed" if kind in {"credential", "access", "route", "chain", "proof"} else "candidate",
                     author=f"model:{last['invocation_id']}",
                     evidence=[
                         {"artifact_id": e["artifact_id"], "lines": e["lines"][:2]}
@@ -185,11 +211,27 @@ async def investigate(ctx: StepContext):
         action = out.get("next_action", {})
         kind = action.get("type")
         if kind == "exec" and action.get("argv"):
-            return ExecJob(
-                argv=[str(a) for a in action["argv"]],
-                purpose=action.get("purpose", "")[:300],
-                timeout_s=ctx.params.get("timeout_s", 300),
+            argv = [str(a) for a in action["argv"]]
+            duplicate = next(
+                (
+                    execution
+                    for execution in ctx.executions(True)
+                    if execution["status"] == "completed" and execution["exit_code"] == 0 and execution["argv"] == argv
+                ),
+                None,
             )
+            if duplicate and not action.get("revalidate", False):
+                feedback["duplicate_command"] = {
+                    "argv": argv,
+                    "execution_id": duplicate["id"],
+                    "message": "This command already succeeded. Use its existing output or set revalidate=true with a reason.",
+                }
+            else:
+                return ExecJob(
+                    argv=argv,
+                    purpose=action.get("purpose", "")[:300],
+                    timeout_s=ctx.params.get("timeout_s", 300),
+                )
         if kind == "spawn" and action.get("objectives"):
             if ctx.task["depth"] >= ctx.params.get("max_depth", 2):
                 feedback["spawn_refused"] = "maximum task depth reached; continue yourself or finish"
@@ -201,7 +243,12 @@ async def investigate(ctx: StepContext):
                             objective=obj[:500],
                             priority=ctx.task["priority"] - 5,
                             budget=Budget(max_invocations=3, max_executions=3),
-                            params={"max_depth": ctx.params.get("max_depth", 2)},
+                            params={
+                                "max_depth": ctx.params.get("max_depth", 2),
+                                "skills": ctx.params.get("skills", []),
+                                "provider": ctx.params.get("provider"),
+                                "model": ctx.params.get("model"),
+                            },
                         )
                     )
                     for obj in action["objectives"][:5]
@@ -240,12 +287,12 @@ REVIEW_SCHEMA = {
 async def review_finding(ctx: StepContext):
     kb = ctx.observations
     obs_id = ctx.params["observation_id"]
+    obs = kb.get(obs_id)
     if ctx.last is None:
         problems = kb.verify(obs_id)
         if problems:
             kb.set_status(obs_id, "rejected", actor="runtime", reason="; ".join(problems))
             return Done({"verdict": "rejected", "rationale": "evidence integrity check failed"})
-        obs = kb.get(obs_id)
         evidence = [
             {
                 "artifact_id": e["artifact_id"],
@@ -268,6 +315,15 @@ async def review_finding(ctx: StepContext):
     out = ctx.last["structured"]
     if out["verdict"] in ("validated", "rejected"):
         kb.set_status(obs_id, out["verdict"], actor=f"model:{ctx.last['invocation_id']}", reason=out["rationale"])
+    if out["verdict"] == "validated" and ctx.params.get("auto_report", True):
+        ctx.spawn(
+            TaskSpec(
+                type="report.osai",
+                objective=f"Update OSAI report after validating {obs_id}",
+                target_id=obs["target_id"],
+                priority=ctx.task["priority"] - 5,
+            )
+        )
     return Done(out)
 
 

@@ -140,13 +140,19 @@ class KnowledgeBase:
         *,
         target_id: str | None = None,
         kind: str | None = None,
+        kinds: tuple[str, ...] | None = None,
+        exclude_target_id: str | None = None,
         statuses: tuple[str, ...] = ("candidate", "observed", "validated"),
     ) -> list[dict[str, Any]]:
         stmt = select(Observation).where(Observation.engagement_id == engagement_id, Observation.status.in_(statuses))
         if target_id:
             stmt = stmt.where(Observation.target_id == target_id)
+        if exclude_target_id:
+            stmt = stmt.where(Observation.target_id != exclude_target_id)
         if kind:
             stmt = stmt.where(Observation.kind == kind)
+        if kinds:
+            stmt = stmt.where(Observation.kind.in_(kinds))
         with self.db.read() as s:
             return [o.to_dict() for o in s.scalars(stmt.order_by(Observation.created_at.desc()))]
 

@@ -16,6 +16,7 @@ from .orm import Invocation
 from .policy import Scope
 from .providers.registry import ProviderRegistry
 from .router import Route
+from .skill_registry import SkillError, SkillRegistry
 
 WORKER_SYSTEM = """You are a reasoning worker inside PETAI, an orchestration system for an \
 authorised security assessment. You do not run tools yourself: you propose actions, and the \
@@ -47,9 +48,11 @@ class ReasoningRunner:
         context: ContextResolver,
         scope: Callable[[str], Scope],
         providers: ProviderRegistry,
+        skills: SkillRegistry | None = None,
     ):
         self.db, self.artifacts, self.context = db, artifacts, context
         self._scope, self._providers = scope, providers
+        self.skills = skills
 
     @asynccontextmanager
     async def session(self) -> AsyncGenerator[None]:
@@ -59,12 +62,20 @@ class ReasoningRunner:
     async def run(self, t: dict, job: ReasonJob, route: Route) -> ReasoningResult:
         task_id = t["id"]
         eid = t["engagement_id"]
+        if job.skills and self.skills is None:
+            message = "reasoning skills were requested but no skill registry is configured"
+            raise SkillError(message)
+        selected_skills = self.skills.resolve(job.skills) if self.skills else []
+        instruction = job.instruction
+        if selected_skills:
+            instruction += "\n\n" + SkillRegistry.render(selected_skills)
         bundle = self.context.build(t, scope=self._scope(eid).model_dump(), extra=job.extra_context)
         inv_id = self.db.next_id("INV")
         ctx_art = self.artifacts.put_json(
             {
                 "system": WORKER_SYSTEM,
-                "instruction": job.instruction,
+                "instruction": instruction,
+                "skills": [skill.provenance() for skill in selected_skills],
                 "context": bundle,
                 "response_schema": job.response_schema,
                 "provider": route.provider,
@@ -76,9 +87,8 @@ class ReasoningRunner:
             target_id=t["target_id"],
             trust_level="runtime",
         )
-        prompt = (
-            f"## Instruction\n{job.instruction}\n\n## Context (JSON)\n{json.dumps(bundle, indent=1, default=str)}"
-            + (f"\n\n## Response schema\n{json.dumps(job.response_schema)}" if job.response_schema else "")
+        prompt = f"## Instruction\n{instruction}\n\n## Context (JSON)\n{json.dumps(bundle, indent=1, default=str)}" + (
+            f"\n\n## Response schema\n{json.dumps(job.response_schema)}" if job.response_schema else ""
         )
         req = ModelRequest(
             task_id=task_id,

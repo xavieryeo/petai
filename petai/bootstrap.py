@@ -1,6 +1,8 @@
 """Composition at application entry points. Components never receive a workspace."""
 
+import os
 from collections.abc import Mapping
+from pathlib import Path
 
 from .artifacts import ArtifactStore
 from .authorization import ExecutionAuthorization
@@ -20,6 +22,7 @@ from .reasoning import ReasoningRunner
 from .recovery import RecoveryService
 from .router import ModelRouter
 from .scheduler import Scheduler
+from .skill_registry import SkillRegistry
 from .tasks import TaskRegistry
 from .workspace import Workspace
 
@@ -51,8 +54,12 @@ def build_scheduler(
     if providers is not None:
         factories = {name: (lambda provider=provider: provider) for name, provider in providers.items()}
     if factories is None:
-        names = [config.provider] if config.provider in config.providers else []
-        factories = provider_factories(names)
+        names = [
+            name
+            for name in config.providers
+            if name == config.provider or any(provider.fallback == name for provider in config.providers.values())
+        ]
+        factories = provider_factories(names, config.providers)
     registry = ProviderRegistry(factories, owns_adapters=providers is None)
     db = workspace.db
     artifacts = ArtifactStore(db, workspace.home / "artifacts")
@@ -62,12 +69,19 @@ def build_scheduler(
     provider_state = ProviderStateStore(db)
     authorization = ExecutionAuthorization(db, tasks, engagements)
     governor = ResourceGovernor(config.concurrency, config.providers, provider_state)
+    skills_root = Path(os.environ.get("PETAI_SKILLS", Path(__file__).resolve().parent.parent / "skills"))
+    skills = SkillRegistry(skills_root)
     jobs = JobDispatcher(
         db=db,
         tasks=tasks,
         handlers=HandlerRunner(db, tasks, artifacts, knowledge),
         reasoning=ReasoningRunner(
-            db, artifacts, ContextResolver(db, artifacts, knowledge), engagements.scope, registry
+            db,
+            artifacts,
+            ContextResolver(db, artifacts, knowledge, config.context),
+            engagements.scope,
+            registry,
+            skills,
         ),
         executor=Executor(db, artifacts, authorization),
         authorization=authorization,

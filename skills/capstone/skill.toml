@@ -1,0 +1,6 @@
+name = "capstone"
+version = "0.1.0"
+description = "Supervised multi-chain AI-enabled enterprise engagement and reporting workflow"
+triggers = ["capstone", "OSAI engagement", "attack chain", "final assessment"]
+required_tools = ["nmap", "curl", "jq", "python3"]
+max_context_chars = 16000

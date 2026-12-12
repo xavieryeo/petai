@@ -316,7 +316,13 @@ class Scheduler:
         if isinstance(job, ExecJob):
             ok, _ = self.governor.can_exec(t["target_id"], _service_key(t))
             return Plan(t, job, None, eff) if ok else None
-        for route in self.router.candidates():
+        if job.provider is None:
+            job.provider = t["params"].get("provider")
+        if job.model is None:
+            job.model = t["params"].get("model")
+        if not job.skills:
+            job.skills = list(t["params"].get("skills", []))
+        for route in self.router.candidates(job):
             ok, _ = self.governor.can_reason(t["target_id"], route.provider)
             if ok:
                 return Plan(t, job, route, eff)

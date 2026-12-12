@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .config import Config
-from .models import ReasoningEffort
+from .models import ReasoningEffort, ReasonJob
 
 
 @dataclass(frozen=True)
@@ -21,9 +21,16 @@ class ModelRouter:
         self.providers = {name: pc.model_copy(deep=True) for name, pc in config.providers.items()}
         self.available = set(available)  # providers with a registered adapter
 
-    def candidates(self) -> list[Route]:
-        provider = self.provider
+    def candidates(self, job: ReasonJob | None = None) -> list[Route]:
+        provider = (job.provider if job else None) or self.provider
         pc = self.providers.get(provider)
-        if provider not in self.available or pc is None:
+        if pc is None:
             return []
-        return [Route(provider, pc.model, pc.effort)]
+        routes = []
+        if provider in self.available:
+            model = (job.model if job else None) or pc.model
+            routes.append(Route(provider, model, pc.effort))
+        if pc.fallback and pc.fallback != provider and pc.fallback in self.available:
+            fallback = self.providers[pc.fallback]
+            routes.append(Route(pc.fallback, fallback.model, fallback.effort))
+        return routes

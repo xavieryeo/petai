@@ -29,6 +29,11 @@ class ProviderConfig(BaseModel):
     slots: int = 6
     model: str = "claude-opus-4-6"
     effort: ReasoningEffort = "high"
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str | None = None
+    api_key_env: str = "OPENAI_API_KEY"
+    timeout_s: float = 300.0
+    fallback: str | None = None
 
 
 class SchedulerConfig(BaseModel):
@@ -37,12 +42,19 @@ class SchedulerConfig(BaseModel):
     tick_s: float = 1.0
 
 
+class ContextConfig(BaseModel):
+    max_artifact_chars: int = 8_000
+    max_total_output_chars: int = 60_000
+    max_shared_observations: int = 50
+
+
 class Config(BaseModel):
     concurrency: Concurrency = Field(default_factory=Concurrency)
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
+    context: ContextConfig = Field(default_factory=ContextConfig)
     # Every reasoning job uses this provider; fake is reserved for dry runs/tests.
-    provider: Literal["claude", "fake"] = "claude"
-    providers: dict[Literal["claude", "fake"], ProviderConfig] = Field(
+    provider: Literal["claude", "fake", "openai"] = "claude"
+    providers: dict[Literal["claude", "fake", "openai"], ProviderConfig] = Field(
         default_factory=lambda: {"claude": ProviderConfig()}
     )
 
@@ -54,4 +66,4 @@ class Config(BaseModel):
 
     def to_toml(self) -> str:
         """Serialize to TOML. Single source of truth: the class defaults."""
-        return tomli_w.dumps(self.model_dump())
+        return tomli_w.dumps(self.model_dump(exclude_none=True))

@@ -1,0 +1,6 @@
+name = "ai-infrastructure"
+version = "0.1.0"
+description = "Assessment of model serving, AI deployment, management APIs, artifacts, and host boundaries"
+triggers = ["AI infrastructure", "model server", "inference endpoint", "model deployment"]
+required_tools = ["nmap", "curl", "jq", "python3"]
+max_context_chars = 14000

@@ -64,6 +64,8 @@ class StepContext:
     observations: Observations
     children: Callable[[TaskSpec], str]
     write_report: ReportWriter
+    executions: Callable[[bool], list[dict[str, Any]]]
+    engagement_data: Callable[[], dict[str, Any]]
 
     @property
     def params(self) -> dict[str, Any]:

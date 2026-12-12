@@ -1,0 +1,6 @@
+name = "rag-pipelines"
+version = "0.1.0"
+description = "Security assessment of retrieval, indexing, corpus, and RAG trust boundaries"
+triggers = ["RAG", "retrieval", "vector database", "document poisoning"]
+required_tools = ["curl", "jq", "python3"]
+max_context_chars = 14000

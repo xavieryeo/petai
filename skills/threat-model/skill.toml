@@ -1,0 +1,6 @@
+name = "threat-model"
+version = "0.1.0"
+description = "Asset, trust-boundary, abuse-case, and coverage modeling for AI-enabled targets"
+triggers = ["threat model", "abuse case", "trust boundary", "coverage"]
+required_tools = ["python3"]
+max_context_chars = 12000

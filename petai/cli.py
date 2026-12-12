@@ -161,6 +161,13 @@ def cmd_task(args):
         tasks = TaskRegistry(ws.db)
         eid = _engagement(ws.db)
         if args.action == "add":
+            params = json.loads(args.params) if args.params else {}
+            if args.skills:
+                params["skills"] = [name.strip() for name in args.skills.split(",") if name.strip()]
+            if args.provider:
+                params["provider"] = args.provider
+            if args.model:
+                params["model"] = args.model
             spec = TaskSpec(
                 type=args.type,
                 objective=args.objective or args.type,
@@ -170,7 +177,7 @@ def cmd_task(args):
                 budget=Budget(
                     max_invocations=args.max_invocations, max_executions=args.max_executions, deadline_s=args.deadline
                 ),
-                params=json.loads(args.params) if args.params else {},
+                params=params,
                 idempotency_key=args.key,
             )
             _print_id(tasks.create(eid, spec))
@@ -330,6 +337,9 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--max-executions", type=int, default=10)
     k.add_argument("--deadline", type=float, help="seconds")
     k.add_argument("--params", help="JSON")
+    k.add_argument("--skills", help="comma-separated skill names; osai-core is added automatically when available")
+    k.add_argument("--provider", help="reasoning provider for this task")
+    k.add_argument("--model", help="model override for this task")
     k.add_argument("--key", help="idempotency key")
     k.set_defaults(fn=cmd_task)
 

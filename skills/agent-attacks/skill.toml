@@ -1,0 +1,6 @@
+name = "agent-attacks"
+version = "0.1.0"
+description = "Assessment of single-agent instruction, memory, confirmation, and tool-use boundaries"
+triggers = ["agent attack", "prompt injection", "excessive agency", "agent memory"]
+required_tools = ["curl", "jq", "python3"]
+max_context_chars = 14000

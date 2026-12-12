@@ -1,0 +1,6 @@
+name = "ai-supply-chain"
+version = "0.1.0"
+description = "Assessment of model, data, dependency, adapter, plugin, and artifact supply chains"
+triggers = ["AI supply chain", "model artifact", "adapter", "model provenance"]
+required_tools = ["python3", "curl", "jq", "git"]
+max_context_chars = 14000

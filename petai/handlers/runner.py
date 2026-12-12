@@ -3,10 +3,13 @@
 from copy import deepcopy
 from dataclasses import dataclass
 
+from sqlalchemy import select
+
 from ..artifacts import ArtifactStore, EvidenceError
 from ..db import Database
 from ..engagements import EngagementService
 from ..knowledge import KnowledgeBase
+from ..orm import Execution
 from ..tasks import TaskRegistry
 from .base import REGISTRY, StepContext, StepOutcome
 
@@ -109,6 +112,23 @@ class HandlerRunner:
                     self._artifacts.link(art, finding, "references")
             return art
 
+        def execution_records(engagement_wide: bool) -> list[dict]:
+            stmt = select(Execution)
+            if engagement_wide:
+                stmt = stmt.where(Execution.engagement_id == eid)
+            else:
+                stmt = stmt.where(Execution.task_id == tid)
+            with self._db.read() as s:
+                return [record.to_dict() for record in s.scalars(stmt.order_by(Execution.created_at))]
+
+        def engagement_data() -> dict:
+            service = EngagementService(self._db)
+            return {
+                "scope": service.scope(eid).model_dump(),
+                "targets": service.targets(eid),
+                "executions": execution_records(True),
+            }
+
         ctx = StepContext(
             task=deepcopy(task),
             checkpoint=checkpoint,
@@ -118,5 +138,7 @@ class HandlerRunner:
             observations=observations,
             children=submit,
             write_report=report,
+            executions=execution_records,
+            engagement_data=engagement_data,
         )
         return StepResult(checkpoint, await fn(ctx))

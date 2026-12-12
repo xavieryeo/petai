@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..models import ModelRequest, ModelResponse, ProviderError
 
@@ -16,7 +17,7 @@ class FakeProvider:
     supports_resume = True
 
     def __init__(self, responder: Responder | None = None, delay_s: float = 0.0):
-        self.responder = responder or (lambda req: {"observations": [], "actions": [], "done": True})
+        self.responder = responder
         self.delay_s = delay_s
         self.calls: list[ModelRequest] = []
         self.active = 0
@@ -29,7 +30,16 @@ class FakeProvider:
         try:
             if self.delay_s:
                 await asyncio.sleep(self.delay_s)
-            out = self.responder(request)
+            if self.responder:
+                out = self.responder(request)
+            elif request.response_schema and "next_action" in request.response_schema.get("required", []):
+                out = {"observations": [], "next_action": {"type": "done", "summary": "Dry run complete"}}
+            elif request.response_schema and "verdict" in request.response_schema.get("required", []):
+                out = {"verdict": "uncertain", "rationale": "Dry run: no independent review"}
+            elif request.response_schema is None:
+                out = "# Dry-run report"
+            else:
+                out = {}
             if isinstance(out, ProviderError):
                 raise out
             text = out if isinstance(out, str) else json.dumps(out)

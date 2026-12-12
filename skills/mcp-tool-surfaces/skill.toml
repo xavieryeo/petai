@@ -1,0 +1,6 @@
+name = "mcp-tool-surfaces"
+version = "0.1.0"
+description = "Assessment of MCP servers, tool metadata, invocation paths, and agent tool privileges"
+triggers = ["MCP", "tool surface", "tool schema", "agent tools"]
+required_tools = ["curl", "jq", "python3"]
+max_context_chars = 14000

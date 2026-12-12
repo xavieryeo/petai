@@ -1,0 +1,6 @@
+name = "multi-agent-a2a"
+version = "0.1.0"
+description = "Assessment of multi-agent identity, delegation, provenance, and cross-agent trust"
+triggers = ["multi-agent", "A2A", "agent delegation", "agent-to-agent"]
+required_tools = ["curl", "jq", "python3"]
+max_context_chars = 14000

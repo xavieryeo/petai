@@ -1,0 +1,6 @@
+name = "osai-core"
+version = "0.1.0"
+description = "Shared method for authorized AI-enabled enterprise red-team engagements"
+triggers = ["osai", "ai red team", "trust boundary", "engagement"]
+required_tools = ["python3", "curl", "jq"]
+max_context_chars = 14000

@@ -25,7 +25,7 @@ Resource-constrained, event-driven task orchestration for **authorised** securit
 | Artifact engine | `petai/artifacts.py` | Content-addressed blobs (sha256), typed nodes and edges, recursive lineage |
 | Knowledge engine | `petai/knowledge.py` | Versioned observations, evidence by line/byte range with excerpt hashes, verification |
 | Context engine | `petai/context.py` | Per-invocation bundle (ancestry, live observations, full numbered output and evidence), persisted as an artifact |
-| Providers | `petai/providers/` | Claude through the Claude Agent SDK (native Claude Code login, built-in tools disabled), fake for tests |
+| Providers | `petai/providers/` | Claude through the Claude Agent SDK (native Claude Code login, built-in tools disabled), OpenAI-compatible chat completions, fake for tests |
 
 **Handlers** (`petai/handlers/`) are cheap step functions. They receive task-local data and capabilities for reading artifacts, recording observations, submitting children, and writing reports. They return the next job they need (`ReasonJob`, `ExecJob`, `Wait`, `Done`, `Fail`), and the scheduler admits it against the governor. No slot is held while a task waits: this is cooperative multitasking at task level. Models propose actions as structured output; the executor rechecks the current scope, task status and budget before starting a process. Any installed program may run; the scope limits only the hosts a command names (its target and any host in its arguments).
 
@@ -103,7 +103,7 @@ Files you edit are TOML: `petai.toml` configures the workspace, and a scope file
 
 When an engagement is finished, `petai destroy DIR` shows what it would delete and `--yes` deletes it. It removes only what PETAI created (`petai.db`, `petai.toml`, `artifacts/`, `exports/`), keeps any other files and the folder that holds them, refuses a folder that is not a workspace, a symbolic link, or the folder you are in, and refuses while a scheduler holds the workspace lock: stop `petai run` first.
 
-Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.investigate` (a loop of model reasoning, a policy-checked command and evidence-cited observations), `review.finding`, `report.draft`.
+Built-in task types: `recon.port_scan` (nmap; XML parsed in Python), `agent.investigate` (a loop of model reasoning, a policy-checked command and evidence-cited observations), `review.finding`, `report.draft`, and `report.osai` (deterministic, incremental OSAI report generation).
 
 ## Models and workloads
 
@@ -121,11 +121,86 @@ A reasoning task waits when Claude is busy, paused, or unavailable. `run --fake`
 
 The configured provider is always enabled. PETAI imposes no per-invocation timeout on Claude calls; existing `enabled` and provider `timeout_s` settings are ignored and can be removed. Explicit task deadlines, cancellation, and command execution timeouts still apply.
 
-PETAI sends context without token budgets, excerpt truncation, or observation/execution count caps, and captures full command output. Claude SDK calls have no PETAI turn cap. The SDK and model's own limits still apply. Legacy `context_token_budget` and `max_output_bytes` settings are ignored and can be removed. Command output is collected in memory before being stored as an artifact.
+PETAI bounds stdout/stderr excerpts with artifact references, but complete command output is still collected in memory before artifact storage. There is no whole-prompt token budget or target-observation count cap, and Claude SDK calls have no PETAI turn cap. The SDK and model's own limits still apply. Legacy `context_token_budget` and `max_output_bytes` settings are ignored and can be removed.
 
 `slots` limits simultaneous calls. Ordinary provider failures use the task's retry budget. Rate-limit responses, exhausted quotas, and authentication errors pause the provider. Legacy `circuit_breaker_failures` and `circuit_breaker_cooldown_s` settings are ignored and can be removed.
 
 Model and effort are included in the invocation context artifacts and the events shown by `petai explain`. Metrics group invocations by model. `petai init` writes these defaults for new workspaces and migrates existing databases, preserving tasks, invocation records, evidence, and the event journal. Normal opens reject incompatible schemas without migrating them. For an older configuration, remove `provider_order`, `[task_providers]`, and other provider sections, and replace the `models` map with `model = "claude-opus-4-6"` under `[providers.claude]`.
+
+## OSAI skills and OpenAI-compatible providers
+
+The repository's `skills/` directory contains OSAI methodology packs. Select them per task; `osai-core` is prepended automatically when available:
+
+~~~
+uv run petai task add --type agent.investigate --skills rag-pipelines,web --objective "Assess retrieval and tool trust boundaries"
+~~~
+
+Set `PETAI_SKILLS` to use a different skill directory. Each skill lives in `skills/<name>/skill.toml` and `skills/<name>/SKILL.md`. Selected skill names, versions, and content hashes are stored in the invocation context artifact. `--provider` and `--model` override the default provider and model for one task.
+
+An OpenAI-compatible provider can use a hosted or local chat-completions endpoint:
+
+~~~toml
+provider = "openai"
+
+[providers.openai]
+model = "your-model-name"
+base_url = "https://your-endpoint.example/v1"
+api_key_env = "OPENAI_API_KEY"
+# fallback = "claude"  # optional provider fallback
+~~~
+
+Set the API key in `OPENAI_API_KEY` (or another variable named by `api_key_env`). Local endpoints may omit the key. Use `fallback = "claude"` on an OpenAI provider entry, or `fallback = "openai"` on the Claude entry, to try the alternate provider when the primary one is unavailable.
+
+## Multi-host state and OSAI reports
+
+Investigation observations support structured `credential`, `access`, `route`, `chain`, `action`, and `proof` records. Their `data` objects can carry secret references, access levels, reproduction steps, screenshots, proof files, points, and limitations. Observed or validated access-related records are shared with other targets; ordinary target facts remain target-local.
+
+Model context includes bounded, numbered stdout and stderr excerpts with artifact references for omitted content. Tune the limits in `petai.toml`:
+
+~~~toml
+[context]
+max_artifact_chars = 8000
+max_total_output_chars = 60000
+max_shared_observations = 50
+~~~
+
+A successful identical command is not repeated automatically. The model receives the original execution ID as feedback and must set `revalidate=true` with a reason to run it again.
+
+Create a deterministic OSAI report at any point:
+
+~~~
+uv run petai task add --type report.osai --objective "Generate the current OSAI report"
+~~~
+
+A validated `review.finding` also spawns `report.osai`, producing a fresh report artifact after validation. Each report contains scope, per-target access paths, commands and relevant output, scripts and modifications, screenshots, proof files and points, reproduction steps, limitations, and explicit missing evidence. Unvalidated findings are excluded. **Human review is required before submission.**
+
+## Feasibility and remaining exam blockers
+
+**Verdict: plausible, but currently unproven for the real OSAI exam.** The repository has useful orchestration, skill loading, multi-host context, and report generation. It does not yet have a demonstrated passing engagement. **Do not treat feature presence, passing unit tests, or a polished report as evidence of exam readiness.**
+
+Current validation is **185 passing tests** and local mocked-provider tests. There has been no live external-model assessment or complete mixed AI/AD mock exam.
+
+Strict blockers:
+
+1. **No passing evidence.** There is no measured 75-point mock, no timing data, and no evidence that two independent attack chains can be completed.
+2. **`--fake` is not a no-op simulation.** It replaces model calls, but deterministic tasks such as Nmap still execute against the target.
+3. **Validation can be circular.** A model can create access/credential observations, those records are automatically marked `observed` and shared, and another model can mark a finding `validated` from excerpts. This is not independent exploit reproduction and can propagate hallucinated access across hosts.
+4. **The skills are methodology, not implementations of exploit paths.** AI, RAG, MCP, AD, and multi-agent success still depends on model knowledge and behavior. There are no deterministic OSAI technique handlers or passing evaluations for the generated skills.
+5. **Provider compatibility is unproven.** Only a local mock server has been exercised. Endpoint-specific JSON-schema support, refusal behavior, content formats, and model quality may differ. A malformed answer or content-level refusal does not trigger the fallback provider.
+6. **Evidence and scoring remain manual.** There is no automatic proof-file verification, screenshot capture, score total, portal flag submission, or guarantee that a model records the required fields.
+7. **The generated report is not a submission package.** `report.osai` creates Markdown, not the required PDF and password-free `.7z`. Reproduction steps, screenshots, and final packaging still require human work.
+8. **Defaults can stop an engagement early.** Recon defaults to the top 100 ports, task invocation/execution budgets are small, and there is no engagement-wide 24-hour deadline or cost ceiling.
+9. **Segmented-network support is not automatic.** New target onboarding, pivots, and proxy management remain operator responsibilities. Child tasks inherit their parent's target.
+10. **Duplicate detection is syntactic.** Only an identical successful argv is blocked; equivalent commands can still repeat work.
+
+### Minimum acceptance test before scheduling the exam
+
+- Complete two independent authorized mock engagements, each exceeding 75 points.
+- Complete at least one mixed AI/traditional chain and one Windows/AD chain without operator rescue.
+- Produce a report whose commands, outputs, scripts, screenshots, proofs, and numbered steps are independently reproducible.
+- Repeat the runs with the exact provider/model configuration intended for the exam.
+
+If those tests fail, the remaining work is exam-performance tuning, not more platform features.
 
 ## Development
 

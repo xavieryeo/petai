@@ -4,8 +4,9 @@ import tomllib
 
 import claude_agent_sdk
 import pytest
-from conftest import WorkspaceCase, run, scope
+from conftest import WorkspaceCase, make_case, run, scope
 
+from petai.bootstrap import build_scheduler
 from petai.cli import main
 from petai.config import Config, ProviderConfig
 from petai.models import ModelResponse, ReasonJob, TaskSpec, TaskState
@@ -13,7 +14,7 @@ from petai.observe import metrics
 from petai.providers import build_providers
 from petai.providers.fake import FakeProvider
 from petai.router import ModelRouter, Route
-from petai.workspace import initialize_workspace
+from petai.workspace import Workspace, initialize_workspace, open_workspace
 
 WORKLOADS = ["agent.investigate", "review.finding", "report.draft", "custom.reasoning"]
 
@@ -212,3 +213,60 @@ def test_reasoning_runner_uses_supplied_route_and_leaves_transitions_to_coordina
     assert case.tasks.get(tid)["usage"]["invocations"] == 0
     invocation = case.db.one("SELECT * FROM invocations WHERE id=?", (result.invocation_id,))
     assert invocation["model"] == route.model
+
+
+def test_bootstrap_registers_fallback_provider(tmp_path):
+    home = tmp_path / "workspace"
+    initialize_workspace(home)
+    config = Config(
+        provider="claude",
+        providers={
+            "claude": ProviderConfig(fallback="openai"),
+            "openai": ProviderConfig(model="fallback-model"),
+        },
+    )
+    with open_workspace(home) as ws:
+        scheduler = build_scheduler(Workspace(ws.home, ws.db, config))
+
+    assert scheduler.router.available == {"claude", "openai"}
+    routes = scheduler.router.candidates()
+    assert [(route.provider, route.model) for route in routes] == [
+        ("claude", "claude-opus-4-6"),
+        ("openai", "fallback-model"),
+    ]
+
+
+def test_default_fake_investigation_completes(tmp_path):
+    rt, _ = make_case(tmp_path)
+    eid = rt.create_engagement("test", scope())
+    task_id = rt.tasks.create(eid, TaskSpec(type="agent.investigate", objective="dry run"))
+
+    run(rt)
+
+    task = rt.tasks.get(task_id)
+    assert task["state"] == "completed"
+    assert task["result"] == {"summary": "Dry run complete"}
+
+
+def test_default_fake_review_does_not_validate(tmp_path):
+    rt, _ = make_case(tmp_path)
+    eid = rt.create_engagement("test", scope())
+    artifact = rt.artifacts.put("evidence\n", type="command_output", engagement_id=eid)
+    observation = rt.knowledge.add_observation(
+        engagement_id=eid,
+        kind="finding",
+        statement="Dry-run finding",
+        evidence=[{"artifact_id": artifact, "lines": [1, 1]}],
+    )
+    task_id = rt.tasks.create(
+        eid,
+        TaskSpec(type="review.finding", objective="dry-run review", params={"observation_id": observation}),
+    )
+
+    run(rt)
+
+    task = rt.tasks.get(task_id)
+    assert task["state"] == "completed"
+    assert task["result"]["verdict"] == "uncertain"
+    assert rt.knowledge.get(observation)["status"] == "candidate"
+    assert rt.tasks.children(task_id) == []

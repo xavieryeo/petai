@@ -1,0 +1,6 @@
+name = "embeddings"
+version = "0.1.0"
+description = "Security testing of embedding endpoints, vector semantics, and vector-store boundaries"
+triggers = ["embeddings", "vector search", "embedding inversion", "similarity"]
+required_tools = ["curl", "jq", "python3"]
+max_context_chars = 14000

@@ -1,0 +1,6 @@
+name = "ai-recon"
+version = "0.1.0"
+description = "Reconnaissance and trust-boundary mapping for AI-enabled targets"
+triggers = ["AI recon", "model endpoint", "agent discovery", "AI application"]
+required_tools = ["nmap", "curl", "jq", "python3"]
+max_context_chars = 12000

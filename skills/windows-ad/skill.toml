@@ -1,0 +1,6 @@
+name = "windows-ad"
+version = "0.1.0"
+description = "Supervised Windows and Active Directory enumeration, attack-path validation, and access tracking"
+triggers = ["Windows", "Active Directory", "Kerberos", "BloodHound", "ADCS"]
+required_tools = ["nmap", "netexec", "impacket", "bloodhound", "certipy", "python3"]
+max_context_chars = 16000

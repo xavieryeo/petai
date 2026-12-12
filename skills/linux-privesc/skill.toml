@@ -1,0 +1,6 @@
+name = "linux-privesc"
+version = "0.1.0"
+description = "Supervised Linux post-access enumeration and privilege-escalation validation"
+triggers = ["Linux", "privilege escalation", "sudo", "SUID", "capabilities"]
+required_tools = ["ssh", "python3", "find", "grep"]
+max_context_chars = 14000

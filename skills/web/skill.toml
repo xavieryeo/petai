@@ -1,0 +1,6 @@
+name = "web"
+version = "0.1.0"
+description = "Methodical web application and API assessment with validated impact"
+triggers = ["web application", "API", "HTTP", "access control"]
+required_tools = ["curl", "jq", "python3", "ffuf"]
+max_context_chars = 14000
